@@ -298,6 +298,13 @@ def test_postgres_admin_authentication_and_csrf():
                 login = client.post("/api/v1/admin/login", json={"username": "integration-admin", "password": "a-strong-local-password"})
                 assert login.status_code == 200 and "HttpOnly" in login.headers["set-cookie"]
                 assert client.get("/api/v1/admin/me").json()["username"] == "integration-admin"
+                assert client.post("/api/v1/admin/sync", json={"kind": "season", "season": 2020}).status_code == 403
+                token = login.json()["csrf_token"]
+                queued = client.post("/api/v1/admin/sync", headers={"X-CSRF-Token": token}, json={"kind": "season", "season": 2020})
+                assert queued.status_code == 200
+                assert client.get("/api/v1/admin/jobs").json()["data"][0]["id"] == queued.json()["job_id"]
+                assert client.get("/api/v1/admin/archive").json()["phase"] == "not_supported"
+                assert client.post("/api/v1/admin/sync", headers={"X-CSRF-Token": token}, json={"kind": "backfill"}).status_code == 422
                 assert client.post("/api/v1/admin/logout").status_code == 403
                 assert client.post("/api/v1/admin/logout", headers={"X-CSRF-Token": login.json()["csrf_token"]}).status_code == 200
                 db.flush()
@@ -306,3 +313,11 @@ def test_postgres_admin_authentication_and_csrf():
         finally:
             db.rollback()
             login_attempts.clear()
+
+
+def test_postgres_api_starts_without_mongodb():
+    from fastapi.testclient import TestClient
+    from app.postgres_main import app
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").json()["status"] == "ok"
+        assert client.get("/api/v1/ready").json()["database"] == "postgresql"

@@ -2476,12 +2476,12 @@ export function AdminPage() {
           <section className="section">
             <div className="section-title">
               <div>
-                <span>MongoDB coverage</span>
+                <span>Stored data coverage</span>
                 <h2>Archive 2000–2026</h2>
               </div>
               <Status
                 kind={
-                  archive.data?.failures || archive.data?.timing?.failures
+                  archive.data?.phase === "not_supported" || archive.data?.failures || archive.data?.timing?.failures
                     ? "warn"
                     : archive.data?.active || archive.data?.timing?.active
                       ? "live"

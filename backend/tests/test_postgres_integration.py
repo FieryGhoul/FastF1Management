@@ -89,6 +89,8 @@ def test_postgres_read_routes_use_imported_records(monkeypatch):
     source.drivers.insert_one({"_id": "2020:preview", "season": 2020, "driverId": "preview", "driverCode": "TST"})
     source.constructors.insert_one({"_id": "2020:team", "season": 2020, "constructorId": "team", "constructorName": "Test Team"})
     source.sessions.insert_one({"_id": "2020-99-R", "event_id": "2020-99", "season": 2020, "round": 99, "code": "R", "name": "Race"})
+    source.results.insert_one({"_id": "result-1", "session_id": "2020-99-R", "Abbreviation": "TST", "FullName": "Test Driver", "Position": 1})
+    source.laps.insert_one({"_id": "lap-1", "session_id": "2020-99-R", "Driver": "TST", "LapNumber": 1, "LapTime": 90000})
     source.artifacts.insert_one({"_id": artifact_key("2020-99-R", "results", {}), "session_id": "2020-99-R", "kind": "results", "payload": {"availability": "available", "data": [{"Position": 1}]}})
     source.dataset_status.insert_one({"subject": "2020-99-R", "dataset": "results", "availability": "available", "source": "test", "last_synced_at": utcnow()})
     source.standings.insert_one({"_id": "2020:latest:drivers", "season": 2020, "round": None, "kind": "drivers", "data": [{"position": 1}]})
@@ -112,6 +114,8 @@ def test_postgres_read_routes_use_imported_records(monkeypatch):
             app.dependency_overrides[get_postgres] = lambda: db
             with TestClient(app) as client:
                 assert 2020 in client.get("/api/v1/seasons").json()["synced"]
+                live = client.get("/api/v1/live").json()
+                assert live["source"] == "PostgreSQL" and live["honest_live"] is True
                 assert client.get("/api/v1/calendar/2020").json()["data"][0]["name"] == "Test Grand Prix"
                 assert client.get("/api/v1/events/2020/99").json()["data"]["id"] == "2020-99"
                 assert client.get("/api/v1/events/2020/98").status_code == 404
@@ -129,6 +133,10 @@ def test_postgres_read_routes_use_imported_records(monkeypatch):
                 assert client.get("/api/v1/circuits/preview-track/map").json()["data"]["points"][0]["X"] == 1
                 assert client.get("/api/v1/sessions/2020-99-R/results").json()["data"] == [{"Position": 1}]
                 assert client.get("/api/v1/sessions/2020-99-R/summary").json()["data"]["name"] == "Race"
+                available = client.get("/api/v1/sessions/2020-99-R/availability").json()["data"]
+                assert {"Results", "Laps", "Telemetry", "Track"}.issubset(set(available["tabs"]))
+                roster = client.get("/api/v1/sessions/2020-99-R/drivers").json()["data"]
+                assert roster[0]["full_name"] == "Test Driver" and roster[0]["telemetry_available"] and roster[0]["is_default"]
                 telemetry = client.get("/api/v1/sessions/2020-99-R/telemetry?drivers=TST&laps=2&channels=Speed").json()
                 assert telemetry["availability"] == "available"
                 assert telemetry["data"]["traces"][0]["returned_point_count"] == 800

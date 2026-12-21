@@ -67,6 +67,30 @@ def calendar(season: int, db: DBSession = Depends(get_postgres)):
             "job_id": job.id if job else None, "status": job.status if job else None}
 
 
+@router.get("/live")
+def live(db: DBSession = Depends(get_postgres)):
+    now = datetime.now(timezone.utc)
+    events = list(db.scalars(select(Event).where(Event.season == now.year).order_by(Event.round_number)))
+    schedule = []
+    for event in events:
+        for session in event.payload.get("sessions", []):
+            value = session.get("starts_at")
+            if not value:
+                continue
+            try:
+                starts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                starts = starts.replace(tzinfo=timezone.utc) if starts.tzinfo is None else starts.astimezone(timezone.utc)
+            except (ValueError, TypeError):
+                continue
+            schedule.append((event, session, starts))
+    schedule.sort(key=lambda item: item[2])
+    upcoming = next((item for item in schedule if item[2] >= now), None)
+    recent = next((item for item in reversed(schedule) if item[2] < now), None)
+    active = next((item for item in schedule if item[2] <= now <= item[2] + timedelta(hours=3)), None)
+    chosen = active or upcoming
+    return {"state": "in_progress" if active else "scheduled" if upcoming else "off_season", "honest_live": True, "message": "FastF1 publishes detailed timing after sessions; this view never fabricates live timing.", "event": chosen[0].payload if chosen else None, "session": chosen[1] if chosen else None, "recent_session": recent[1] if recent else None, "checked_at": now.isoformat(), "source": "PostgreSQL"}
+
+
 @router.get("/events/{season}/{round_number}")
 def event(season: int, round_number: int, db: DBSession = Depends(get_postgres)):
     row = db.scalar(select(Event).where(Event.season == season, Event.round_number == round_number))
@@ -160,6 +184,45 @@ def circuit_map(slug: str, db: DBSession = Depends(get_postgres)):
     if not payload.get("map_data"):
         return {"availability": "unavailable", "unavailable_reason": "No circuit outline has been imported.", "data": None, "source": "PostgreSQL"}
     return {"availability": "available", "data": payload["map_data"], "source": payload.get("map_source_attribution") or "FastF1 position data", "source_url": payload.get("map_source_url"), "reference_session": payload.get("map_reference_session")}
+
+
+@router.get("/sessions/{session_id}/availability")
+def session_availability(session_id: str, db: DBSession = Depends(get_postgres)):
+    session = db.get(Session, session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    states = {row.dataset: row.availability for row in db.scalars(select(DatasetStatus).where(DatasetStatus.subject == session_id))}
+    present = set(db.scalars(select(SessionRecord.kind).where(SessionRecord.session_id == session_id).distinct()))
+    def dataset_available(dataset, record_kind):
+        return record_kind in present and states.get(dataset, "available") == "available"
+    event = db.get(Event, session.event_id)
+    circuit = db.get(Circuit, event.circuit_id) if event and event.circuit_id else None
+    available = {"Overview": True, "Results": dataset_available("results", "result"), "Laps": dataset_available("laps", "lap"), "Telemetry": session.season >= 2018 and session.code.upper() == "R", "Strategy": dataset_available("strategy", "strategy"), "Weather": dataset_available("weather", "weather"), "Race Control": dataset_available("race-control", "race-control"), "Track": bool(circuit and circuit.payload.get("map_data"))}
+    return {"availability": "available", "data": {"session_code": session.code, "tabs": [name for name, enabled in available.items() if enabled], "datasets": available}, "source": "PostgreSQL"}
+
+
+@router.get("/sessions/{session_id}/drivers")
+def session_drivers(session_id: str, db: DBSession = Depends(get_postgres)):
+    session = db.get(Session, session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    records = list(db.scalars(select(SessionRecord).where(SessionRecord.session_id == session_id, SessionRecord.kind.in_(("result", "lap")))))
+    by_code = {str(row.payload["Abbreviation"]).upper(): row.payload for row in records if row.kind == "result" and row.payload.get("Abbreviation")}
+    telemetry_state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == "telemetry"))
+    telemetry_codes = set()
+    if telemetry_state and telemetry_state.availability == "available":
+        telemetry_codes = {str(row.payload.get("driver")).upper() for row in db.scalars(select(Artifact).where(Artifact.session_id == session_id, Artifact.kind == "telemetry-lap", Artifact.object_id.is_not(None))) if row.payload.get("driver")}
+    codes = set(by_code) | telemetry_codes
+    drivers_by_code = {str(row.payload.get("driverCode")).upper(): row.payload for row in db.scalars(select(Driver).where(Driver.season == session.season)) if row.payload.get("driverCode")}
+    laps = [row.payload for row in records if row.kind == "lap" and str(row.payload.get("Driver", "")).upper() in codes and isinstance(row.payload.get("LapTime"), (int, float)) and row.payload["LapTime"] > 0]
+    fastest = str(min(laps, key=lambda row: row["LapTime"]).get("Driver", "")).upper() if laps else ""
+    rows = []
+    for code in codes:
+        result, driver = by_code.get(code, {}), drivers_by_code.get(code, {})
+        full_name = result.get("FullName") or " ".join(filter(None, [driver.get("givenName"), driver.get("familyName")])) or code
+        rows.append({"code": code, "full_name": full_name, "driver_number": result.get("DriverNumber") or driver.get("driverNumber"), "team_name": result.get("TeamName"), "telemetry_available": code in telemetry_codes, "is_default": code == fastest})
+    rows.sort(key=lambda row: (str(row["full_name"]), row["code"]))
+    return {"availability": "available" if rows else "awaiting_data", "unavailable_reason": None if rows else "The session driver list is not available yet.", "data": rows, "source": "PostgreSQL"}
 
 
 @router.get("/sessions/{session_id}/telemetry")

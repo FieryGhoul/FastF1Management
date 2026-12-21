@@ -12,7 +12,7 @@ For a new, empty PostgreSQL database, initialize the versioned schema with
 until its actual schema has been compared and a migration path prepared.
 
 For local development only, `POSTGRES_READ_PREVIEW=true` switches the seasons,
-calendar, event, standings, driver, team, circuit, session artifact and telemetry read endpoints to PostgreSQL/S3. The rest of the
+calendar, event, live state, standings, driver, team, circuit, session availability, driver roster, session artifact and telemetry read endpoints to PostgreSQL/S3. The rest of the
 application still requires MongoDB. Missing season data is queued in PostgreSQL;
 the experimental season/session/telemetry worker can be started with
 `python -m app.postgres_worker`; run `python -m app.postgres_scheduler` in a

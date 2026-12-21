@@ -8,10 +8,11 @@ from datetime import timedelta
 from sqlalchemy import func, select, text
 
 from .config import get_settings
-from .database import IngestionJob, JobAttempt, claim_job, db_session, engine, recover_stale_jobs, utcnow
+from .database import Artifact, IngestionJob, JobAttempt, claim_job, db_session, engine, recover_stale_jobs, utcnow
+from .driver_portraits import get_official_driver_portraits
 from .fastf1_adapter import FastF1Adapter
 from .import_metrics import observe_import
-from .postgres_ingestion import fetch_season, persist_season, persist_session, persist_track, publish_telemetry, stage_telemetry
+from .postgres_ingestion import fetch_season, persist_season, persist_session, persist_track, publish_telemetry, stage_telemetry, upsert
 
 logger = logging.getLogger("postgres-worker")
 LEASE = timedelta(minutes=15)
@@ -52,12 +53,12 @@ def process_next(adapter, min_interval_seconds=0):
 
 def _process_next_locked(adapter, min_interval_seconds):
     with db_session() as db:
-        recover_stale_jobs(db, kinds=("season", "session", "telemetry", "track"))
+        recover_stale_jobs(db, kinds=("season", "session", "telemetry", "track", "portraits"))
         if min_interval_seconds:
             last = db.scalar(select(func.max(IngestionJob.updated_at)).where(IngestionJob.attempts > 0, IngestionJob.status.in_(("queued", "completed", "failed"))))
             if last and utcnow() < last + timedelta(seconds=min_interval_seconds):
                 return False
-        job = claim_job(db, lease=LEASE, kinds=("season", "session", "telemetry", "track"))
+        job = claim_job(db, lease=LEASE, kinds=("season", "session", "telemetry", "track", "portraits"))
         if job is None:
             return False
         job_id, attempt, kind, payload = job.id, job.attempts, job.kind, dict(job.payload)
@@ -81,6 +82,10 @@ def _process_next_locked(adapter, min_interval_seconds):
                 raise RuntimeError("Core session data is unavailable; retrying instead of publishing a partial import")
         elif kind == "track":
             bundle = adapter.session_artifact(payload["session_id"], "track", {})
+        elif kind == "portraits":
+            bundle = get_official_driver_portraits(allow_stale=False)
+            if not bundle:
+                raise RuntimeError("Official driver portraits are unavailable")
         else:
             bundle = stage_telemetry(adapter, payload["session_id"])
         with db_session() as db:
@@ -93,6 +98,9 @@ def _process_next_locked(adapter, min_interval_seconds):
                 result = persist_session(db, payload["session_id"], bundle)
             elif kind == "track":
                 result = persist_track(db, payload["session_id"], bundle)
+            elif kind == "portraits":
+                upsert(db, Artifact, {"id": "current:driver-portraits", "kind": "driver-portraits", "payload": {"data": bundle}, "updated_at": utcnow()})
+                result = {"portraits": len(bundle)}
             else:
                 result = publish_telemetry(db, payload["session_id"], bundle)
             job.status, job.progress, job.error, job.lease_until, job.updated_at = "completed", 100, None, None, utcnow()

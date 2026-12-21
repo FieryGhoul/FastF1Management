@@ -355,9 +355,49 @@ def test_scheduler_waits_for_session_and_deduplicates_jobs():
             assert db.query(IngestionJob).filter_by(key="session:2197-1-R").count() == 1
             assert db.query(IngestionJob).filter_by(key="session:2197-1-Q").count() == 0
             assert db.query(IngestionJob).filter_by(key="season:2197").count() == 1
+            assert db.query(IngestionJob).filter_by(key="portraits:current", status="queued").count() == 1
             assert db.query(IngestionJob).filter_by(kind="session", status="queued").count() == 5
         finally:
             db.rollback()
+
+
+def test_portraits_import_serves_stored_data_and_preserves_it_on_failure(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.database import Artifact
+    from app.postgres_main import app
+    from app.postgres_worker import process_next
+
+    key = "integration-test:portraits"
+    artifact_id = "current:driver-portraits"
+    init_database()
+    with db_session() as db:
+        existing = db.get(Artifact, artifact_id)
+        old = (existing.kind, existing.payload, existing.updated_at) if existing else None
+        queue_job(db, "portraits", key, {}, priority=1000000)
+    try:
+        rows = [{"full_name": "Test Driver", "image_url": "https://example.test/image.webp", "season": 2020}]
+        monkeypatch.setattr("app.postgres_worker.get_official_driver_portraits", lambda **kwargs: rows)
+        assert process_next(object())
+        with TestClient(app) as client:
+            assert client.get("/api/v1/driver-portraits/current").json()["data"] == rows
+        with db_session() as db:
+            queue_job(db, "portraits", key, {}, priority=1000000)
+        def fail(**kwargs):
+            raise RuntimeError("upstream unavailable")
+        monkeypatch.setattr("app.postgres_worker.get_official_driver_portraits", fail)
+        assert process_next(object())
+        with TestClient(app) as client:
+            assert client.get("/api/v1/driver-portraits/current").json()["data"] == rows
+        with db_session() as db:
+            assert db.query(IngestionJob).filter_by(key=key, status="queued").count() == 1
+    finally:
+        with db_session() as db:
+            db.execute(delete(IngestionJob).where(IngestionJob.key == key))
+            artifact = db.get(Artifact, artifact_id)
+            if old:
+                artifact.kind, artifact.payload, artifact.updated_at = old
+            elif artifact:
+                db.delete(artifact)
 
 
 def test_worker_lock_and_cooldown_prevent_concurrent_or_rapid_imports():

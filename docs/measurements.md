@@ -33,3 +33,9 @@ Lease recovery marks an interrupted running attempt abandoned. A crash between
 job completion and saving its attempt metrics can leave an attempt marked
 running; missing metrics must not be interpreted as zero. This instrumentation
 has not yet measured a production import.
+
+The PostgreSQL preview reads the current driver portrait index from PostgreSQL;
+the scheduler queues a refresh roughly every six hours and the worker fetches
+it outside page requests. A failed refresh retains the previous index. The
+effect on first-request latency has not yet been measured against the legacy
+application.

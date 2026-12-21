@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func, select, text
 
 from .config import get_settings
-from .database import IngestionJob, db_session
+from .database import Artifact, IngestionJob, db_session
 from .metrics import RequestMetricsMiddleware
 from .postgres_read import router as read_router
 from .postgres_security import router as admin_router
@@ -37,12 +37,11 @@ def ready():
 
 @app.get("/api/v1/driver-portraits/current")
 def driver_portraits():
-    from .driver_portraits import get_official_driver_portraits
-    try:
-        rows = get_official_driver_portraits()
-    except Exception:
-        rows = []
-    return {"data": rows, "availability": "available" if rows else "unavailable", "unavailable_reason": None if rows else "Official driver portraits are temporarily unavailable.", "source": "Formula 1"}
+    with db_session() as db:
+        artifact = db.get(Artifact, "current:driver-portraits")
+        rows = artifact.payload.get("data", []) if artifact else []
+        updated_at = artifact.updated_at if artifact else None
+    return {"data": rows, "availability": "available" if rows else "awaiting_data", "unavailable_reason": None if rows else "Official driver portraits have not been imported yet.", "source": "Formula 1", "updated_at": updated_at}
 
 
 @app.websocket("/api/v1/updates")

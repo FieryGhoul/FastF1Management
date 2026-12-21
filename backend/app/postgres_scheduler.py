@@ -7,7 +7,7 @@ from datetime import timedelta
 from sqlalchemy import func, select
 
 from .config import get_settings
-from .database import Circuit, DatasetStatus, Event, IngestionJob, Session, db_session, queue_job, utcnow
+from .database import Artifact, Circuit, DatasetStatus, Event, IngestionJob, Session, db_session, queue_job, utcnow
 
 logger = logging.getLogger("postgres-scheduler")
 
@@ -32,7 +32,10 @@ def schedule_once(db, now=None):
     sessions = list(db.scalars(select(Session).where(Session.season == now.year, Session.starts_at.is_not(None)).order_by(Session.starts_at.desc())))
     near_event = any(abs((session.starts_at - now).total_seconds()) <= 36 * 3600 for session in sessions)
     calendar = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == str(now.year), DatasetStatus.dataset == "calendar"))
-    counts = {"season": 0, "session": 0, "track": 0}
+    counts = {"season": 0, "session": 0, "track": 0, "portraits": 0}
+    portraits = db.get(Artifact, "current:driver-portraits")
+    if portraits is None or now - portraits.updated_at >= timedelta(hours=6):
+        counts["portraits"] += int(queue_unless_failed(db, "portraits", "portraits:current", {}))
     pending = {kind: db.scalar(select(func.count()).select_from(IngestionJob).where(IngestionJob.kind == kind, IngestionJob.status.in_(("queued", "running")))) or 0 for kind in ("session", "track")}
     if needs_refresh(calendar, now, timedelta(minutes=5) if near_event else timedelta(hours=6)):
         counts["season"] += int(queue_unless_failed(db, "season", f"season:{now.year}", {"season": now.year}))

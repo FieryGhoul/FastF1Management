@@ -6,7 +6,8 @@ import html
 import re
 import threading
 import time
-from urllib.request import Request, urlopen
+from urllib.request import Request
+from urllib import request as urllib_request
 
 
 OFFICIAL_DRIVERS_URL = "https://www.formula1.com/en/drivers"
@@ -40,7 +41,7 @@ def parse_official_driver_portraits(page: str) -> list[dict[str, str | int]]:
     return rows
 
 
-def get_official_driver_portraits() -> list[dict[str, str | int]]:
+def get_official_driver_portraits(*, allow_stale: bool = True) -> list[dict[str, str | int]]:
     """Fetch and cache the official current grid's full-length assets."""
     global _cached_at, _cached_rows
     now = time.monotonic()
@@ -55,7 +56,7 @@ def get_official_driver_portraits() -> list[dict[str, str | int]]:
             },
         )
         try:
-            with urlopen(request, timeout=15) as response:  # noqa: S310 - fixed trusted URL
+            with urllib_request.urlopen(request, timeout=15) as response:  # noqa: S310 - fixed trusted URL
                 page = response.read().decode("utf-8")
             rows = parse_official_driver_portraits(page)
             if not rows:
@@ -63,6 +64,6 @@ def get_official_driver_portraits() -> list[dict[str, str | int]]:
             _cached_rows = rows
             _cached_at = now
         except Exception:
-            if not _cached_rows:
+            if not allow_stale or not _cached_rows:
                 raise
         return list(_cached_rows)

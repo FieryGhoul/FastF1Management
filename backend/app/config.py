@@ -6,6 +6,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     app_name: str = "Race Data API"
+    database_url: str = "postgresql+psycopg://race:race-local@localhost:5432/race_data"
+    s3_bucket: str = "race-data-local"
+    s3_region: str = "ap-south-1"
+    s3_endpoint_url: str | None = None
+    s3_prefix: str = "race-data"
+    s3_presign_seconds: int = 300
+    # Compatibility inputs are retained only while the legacy importer is
+    # being replaced. Production PostgreSQL deployments do not set these.
     mongodb_url: str = "mongodb://localhost:27017"
     mongodb_database: str = "race_data"
     frontend_origin: str = "http://localhost:5173"

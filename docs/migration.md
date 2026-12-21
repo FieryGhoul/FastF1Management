@@ -1,0 +1,25 @@
+# MongoDB to PostgreSQL/S3 migration
+
+The migration command is intentionally credential-free in source control. Set
+`MONGO_SOURCE_URL` as a read-only source URI and `DATABASE_URL` outside Git.
+Set normal AWS credentials and `S3_BUCKET` when copying telemetry.
+
+```powershell
+cd backend
+$env:MONGO_SOURCE_URL = 'mongodb+srv://readonly:...'
+$env:DATABASE_URL = 'postgresql+psycopg://...'
+python -m app.migrate_mongo --dry-run
+python -m app.migrate_mongo --pilot-session 2025-1-R
+python -m app.migrate_mongo
+```
+
+`--dry-run` only reports collection counts. A pilot copies one complete session,
+its results/laps/strategy/weather/race-control rows and compressed telemetry
+objects. It can be rerun: primary keys, natural unique constraints and
+checksum-addressed S3 keys make the operation idempotent.
+
+Before full migration, compare collection/row counts, sample checksums, all
+public API responses for the selected weekend, and telemetry chart data. Keep
+the old deployment intact and do not change DNS until the new service passes
+these checks. Rollback means routing traffic back to the old deployment; no
+Mongo data is modified by this command.

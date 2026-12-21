@@ -35,6 +35,7 @@ export function Layout({ children }: { children: ReactNode }) {
   ];
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#main-content">Skip to race data</a>
       <header className="site-header">
         <Link to="/" className="wordmark" aria-label="Race Data home">
           <span>RD</span>
@@ -61,7 +62,7 @@ export function Layout({ children }: { children: ReactNode }) {
           </button>
         </div>
       </header>
-      <main>{children}</main>
+      <main id="main-content" tabIndex={-1}>{children}</main>
       <footer>
         <span>RACE DATA / FASTF1</span>
         <span>Timing data is informational and may be delayed.</span>
@@ -75,14 +76,21 @@ export function UpdateBridge() {
   const client = useQueryClient();
   useEffect(() => {
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(
-      `${protocol}//${location.host}/api/v1/updates`,
-    );
-    socket.onmessage = (event) => {
-      const payload = JSON.parse(event.data);
-      if (payload.event === "sync.completed") client.invalidateQueries();
+    let retry: number | undefined;
+    let socket: WebSocket;
+    const connect = () => {
+      socket = new WebSocket(`${protocol}//${location.host}/api/v1/updates`);
+      socket.onclose = () => { retry = window.setTimeout(connect, 5_000); };
+      socket.onmessage = (event) => {
+        const payload = JSON.parse(event.data);
+        if (payload.event === "sync.completed") client.invalidateQueries();
+      };
     };
-    return () => socket.close();
+    connect();
+    return () => {
+      if (retry) window.clearTimeout(retry);
+      socket.close();
+    };
   }, [client]);
   return null;
 }

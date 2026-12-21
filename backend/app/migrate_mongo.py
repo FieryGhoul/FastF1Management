@@ -1,0 +1,95 @@
+"""Resumable, credential-free MongoDB to PostgreSQL/S3 migration command.
+
+Credentials are supplied at runtime through MONGO_SOURCE_URL, DATABASE_URL and
+standard AWS credentials. The command never writes credentials to disk.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+from datetime import datetime, timezone
+from typing import Any, Iterable
+
+from pymongo import MongoClient
+from sqlalchemy.dialects.postgresql import insert
+
+from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, IngestionJob, Season, Session, SessionRecord, db_session, init_database
+from .object_store import ObjectStore
+
+
+def clean(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).isoformat()
+    if isinstance(value, dict):
+        return {str(k): clean(v) for k, v in value.items() if k != "_id"}
+    if isinstance(value, list):
+        return [clean(v) for v in value]
+    return value
+
+
+def upsert(db, model, values: dict[str, Any], keys: list[str]) -> None:
+    statement = insert(model).values(**values)
+    updates = {key: statement.excluded[key] for key in values if key not in keys and key not in {"created_at"}}
+    db.execute(statement.on_conflict_do_update(index_elements=keys, set_=updates))
+
+
+def migrate_reference(db, source) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for doc in source.seasons.find({}):
+        year = int(doc.get("year", doc.get("_id")))
+        upsert(db, Season, {"year": year, "payload": clean(doc)}, ["year"]); counts["seasons"] = counts.get("seasons", 0) + 1
+    for doc in source.circuits.find({}):
+        payload = clean(doc); ident = str(doc.get("slug") or doc.get("_id"))
+        upsert(db, Circuit, {"id": ident, "external_id": doc.get("external_id"), "name": str(doc.get("name") or ident), "country": doc.get("country"), "payload": payload}, ["id"]); counts["circuits"] = counts.get("circuits", 0) + 1
+    for doc in source.events.find({}):
+        payload = clean(doc); ident = str(doc.get("id") or doc.get("_id")); season, round_number = int(doc["season"]), int(doc["round"])
+        upsert(db, Event, {"id": ident, "season": season, "round_number": round_number, "circuit_id": doc.get("circuit_slug"), "name": str(doc.get("name") or ident), "starts_at": doc.get("date"), "payload": payload}, ["id"]); counts["events"] = counts.get("events", 0) + 1
+    for collection, model, field in (("drivers", Driver, "driverId"), ("constructors", Constructor, "constructorId")):
+        for doc in source[collection].find({}):
+            ident = str(doc.get("_id")); values = {"id": ident, "season": int(doc["season"]), field.replace("Id", "_id"): str(doc.get(field) or ident), "payload": clean(doc)}
+            upsert(db, model, values, ["id"]); counts[collection] = counts.get(collection, 0) + 1
+    return counts
+
+
+def migrate_sessions(db, source, store: ObjectStore | None, pilot_session: str | None) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    query = {"_id": pilot_session} if pilot_session else {}
+    for doc in source.sessions.find(query):
+        ident = str(doc.get("_id")); payload = clean(doc)
+        upsert(db, Session, {"id": ident, "event_id": str(doc["event_id"]), "season": int(doc["season"]), "round_number": int(doc["round"]), "code": str(doc["code"]), "starts_at": doc.get("starts_at"), "payload": payload}, ["id"]); counts["sessions"] = counts.get("sessions", 0) + 1
+        for collection, kind, identity in (("results", "result", lambda d: str(d.get("DriverNumber") or d.get("Driver") or d.get("Position"))), ("laps", "lap", lambda d: f"{d.get('Driver')}:{d.get('LapNumber')}"), ("strategies", "strategy", lambda d: f"{d.get('Driver')}:{d.get('Stint')}"), ("weather_samples", "weather", lambda d: str(d.get("Time"))), ("race_control_messages", "race-control", lambda d: str(d.get("Time")))):
+            for row in source[collection].find({"session_id": ident}):
+                data = clean(row); key = identity(row)
+                upsert(db, SessionRecord, {"id": f"{ident}:{kind}:{key}", "session_id": ident, "kind": kind, "identity": key, "position": row.get("Position"), "driver_code": row.get("Driver"), "occurred_at": row.get("Time") if isinstance(row.get("Time"), datetime) else None, "payload": data}, ["id"]); counts[collection] = counts.get(collection, 0) + 1
+        if store:
+            for telemetry in source.telemetry_laps.find({"session_id": ident}):
+                data = gzip.compress(json.dumps(clean(telemetry), separators=(",", ":")).encode())
+                obj = store.put(db, namespace=f"telemetry/{ident}", data=data, content_type="application/gzip")
+                upsert(db, Artifact, {"id": f"telemetry:{telemetry.get('_id')}", "session_id": ident, "kind": "telemetry-lap", "object_id": obj.id, "payload": {"driver": telemetry.get("driver"), "lap": telemetry.get("lap")}}, ["id"]); counts["telemetry_laps"] = counts.get("telemetry_laps", 0) + 1
+    return counts
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Migrate MongoDB race data to PostgreSQL and private S3")
+    parser.add_argument("--source-db", default=os.getenv("MONGO_SOURCE_DATABASE", "race_data"))
+    parser.add_argument("--pilot-session", help="Migrate one complete session before the full archive")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-s3", action="store_true")
+    args = parser.parse_args()
+    uri = os.getenv("MONGO_SOURCE_URL")
+    if not uri:
+        raise SystemExit("MONGO_SOURCE_URL must be supplied outside the repository")
+    source = MongoClient(uri, tz_aware=True)[args.source_db]
+    if args.dry_run:
+        print(json.dumps({name: source[name].count_documents({}) for name in source.list_collection_names()}, indent=2)); return
+    init_database(); store = None if args.skip_s3 else ObjectStore()
+    with db_session() as db:
+        result = migrate_reference(db, source)
+        result.update(migrate_sessions(db, source, store, args.pilot_session))
+    print(json.dumps({"migrated": result, "pilot_session": args.pilot_session}, indent=2, default=str))
+
+
+if __name__ == "__main__":
+    main()

@@ -38,10 +38,17 @@ python -m app.verify_migration --event 2025-1
 python -m app.migrate_mongo
 ```
 
-`--dry-run` only reports collection counts. The current pilot attempts all sessions in one event,
+`--dry-run` inventories collection counts and identifier relationships. The current pilot attempts all sessions in one event,
 its results/laps/strategy/weather/race-control rows and compressed telemetry
 objects. It can be rerun: primary keys, natural unique constraints and
 checksum-addressed S3 keys make the operation idempotent.
+
+The dry run also flags non-empty operational and unknown collections, unscoped
+artifacts, and status subjects the importer does not recognize. A full run is
+blocked while any of those are present, because skipping them could lose data;
+`--skip-s3` is restricted to pilot diagnostics. See the
+[static collection and route inventory](mongodb-inventory.md). The inventory
+has not yet been checked against production credentials or data.
 
 When `--skip-s3` is used for local diagnostics, available telemetry is marked
 `awaiting_data` rather than falsely marked available. With S3 enabled, the

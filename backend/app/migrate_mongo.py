@@ -23,6 +23,32 @@ from .object_store import ObjectStore
 from .postgres_ingestion import parse_time
 
 
+MAPPED_COLLECTIONS = frozenset({"seasons", "events", "sessions", "drivers", "constructors", "circuits", "standings", "results", "laps", "strategies", "weather_samples", "race_control_messages", "telemetry_laps", "artifacts", "dataset_status"})
+UNMAPPED_OPERATIONAL_COLLECTIONS = frozenset({"jobs", "sync_controls", "backfill_failures", "admin_users", "admin_sessions"})
+
+
+def inventory(source) -> dict:
+    """Report source-side counts without reading or displaying credentials."""
+    counts = {name: source[name].count_documents({}) for name in sorted(source.list_collection_names()) if not name.startswith("system.")}
+    unknown = {name: count for name, count in counts.items() if name not in MAPPED_COLLECTIONS | UNMAPPED_OPERATIONAL_COLLECTIONS and count}
+    unmapped = {name: count for name, count in counts.items() if name in UNMAPPED_OPERATIONAL_COLLECTIONS and count}
+    # The current migration only copies artifacts and statuses attached to a
+    # recognized session or reference subject. Identify the rest explicitly.
+    unmatched_artifacts = source.artifacts.count_documents({"$or": [{"session_id": {"$exists": False}}, {"session_id": None}]})
+    session_ids = {str(item["_id"]) for item in source.sessions.find({}, {"_id": 1})}
+    subjects = [str(state.get("subject", "")) for state in source.dataset_status.find({}, {"subject": 1})]
+    unmatched_statuses = sum(1 for value in subjects if not re.fullmatch(r"(?:all|\d{4}(?:-\d+){0,1}(?:-[A-Za-z0-9]+)?)", value))
+    orphan_statuses = sum(1 for value in subjects if re.fullmatch(r"\d{4}-\d+-[A-Za-z0-9]+", value) and value not in session_ids)
+    orphaned = {}
+    for collection in ("results", "laps", "strategies", "weather_samples", "race_control_messages", "telemetry_laps", "artifacts"):
+        invalid = [value for value in source[collection].distinct("session_id") if value is not None and str(value) not in session_ids]
+        missing = 0 if collection == "artifacts" else source[collection].count_documents({"$or": [{"session_id": {"$exists": False}}, {"session_id": None}]})
+        count = missing + (source[collection].count_documents({"session_id": {"$in": invalid}}) if invalid else 0)
+        if count:
+            orphaned[collection] = count
+    return {"collections": counts, "unmapped_operational": unmapped, "unknown_nonempty": unknown, "artifacts_without_session": unmatched_artifacts, "unrecognized_status_subjects": unmatched_statuses, "orphaned_session_statuses": orphan_statuses, "orphaned_session_documents": orphaned}
+
+
 def clean(value: Any) -> Any:
     if isinstance(value, datetime):
         return value.astimezone(timezone.utc).isoformat()
@@ -142,8 +168,13 @@ def main() -> None:
     if not uri:
         raise SystemExit("MONGO_SOURCE_URL must be supplied outside the repository")
     source = MongoClient(uri, tz_aware=True)[args.source_db]
+    report = inventory(source)
     if args.dry_run:
-        print(json.dumps({name: source[name].count_documents({}) for name in source.list_collection_names()}, indent=2)); return
+        print(json.dumps(report, indent=2)); return
+    if args.skip_s3 and not (args.pilot_session or args.pilot_event):
+        raise SystemExit("--skip-s3 is limited to pilot diagnostics; a full migration must copy objects.")
+    if not (args.pilot_session or args.pilot_event) and (report["unmapped_operational"] or report["unknown_nonempty"] or report["artifacts_without_session"] or report["unrecognized_status_subjects"] or report["orphaned_session_statuses"] or report["orphaned_session_documents"]):
+        raise SystemExit("Full migration is blocked: source has unmapped data. Run --dry-run and resolve every reported collection before continuing.")
     init_database(); store = None if args.skip_s3 else ObjectStore()
     with db_session() as db:
         result = migrate_reference(db, source)

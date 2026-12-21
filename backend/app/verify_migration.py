@@ -8,13 +8,14 @@ import gzip
 import json
 import os
 import sys
+from datetime import datetime, timezone
 
 from bson import json_util
 from pymongo import MongoClient
 from sqlalchemy import select
 
 from .database import Artifact, DatasetStatus, Event, S3Object, Session, SessionRecord, db_session
-from .migrate_mongo import clean
+from .migrate_mongo import clean, verify_telemetry_coverage
 from .object_store import ObjectStore
 from .postgres_ingestion import parse_time
 
@@ -32,6 +33,12 @@ def verify_weekend(db, source, store, event_id: str) -> dict:
         raise ValueError("Source event has no sessions")
     target_ids = set(db.scalars(select(Session.id).where(Session.event_id == event_id)))
     source_ids = {str(row["_id"]) for row in sessions}
+    scheduled_ids = {str(item.get("id")) for item in event.get("sessions", []) if item.get("id")}
+    completeness = []
+    if not scheduled_ids or scheduled_ids != source_ids or len(scheduled_ids) != len(event.get("sessions", [])):
+        completeness.append("The event schedule and stored session IDs do not match.")
+    if not any(str(row.get("code", "")).upper() == "R" for row in sessions):
+        completeness.append("The event has no stored race session.")
     if source_ids != target_ids:
         mismatches.append({"subject": event_id, "dataset": "sessions", "reason": "session ID sets differ", "source_count": len(source_ids), "target_count": len(target_ids)})
     counts = {"sessions": len(sessions), "records": 0, "artifacts": 0, "telemetry_objects": 0, "statuses": 0}
@@ -62,6 +69,23 @@ def verify_weekend(db, source, store, event_id: str) -> dict:
                 mismatches.append({"subject": sid, "dataset": "artifacts", "reason": "missing or different artifact", "identity": str(artifact["_id"])})
             counts["artifacts"] += 1
         source_states = list(source.dataset_status.find({"subject": sid}))
+        state_map = {str(item.get("dataset")): item for item in source_states}
+        starts = parse_time(session.get("starts_at"))
+        if not starts or starts > datetime.now(timezone.utc):
+            completeness.append(f"{sid}: session start is absent or in the future.")
+        for dataset in ("summary", "results", "laps", "strategy", "weather", "race-control"):
+            if state_map.get(dataset, {}).get("availability") not in {"available", "unavailable"}:
+                completeness.append(f"{sid}: {dataset} is not in a terminal availability state.")
+        if str(session.get("code", "")).upper() == "R":
+            if state_map.get("results", {}).get("availability") != "available" or source.results.count_documents({"session_id": sid}) == 0:
+                completeness.append(f"{sid}: race classification is not available.")
+            if int(session.get("season") or 0) >= 2018 and state_map.get("telemetry", {}).get("availability") not in {"available", "unavailable"}:
+                completeness.append(f"{sid}: telemetry is not in a terminal availability state.")
+        if state_map.get("telemetry", {}).get("availability") == "available":
+            try:
+                verify_telemetry_coverage(source, sid)
+            except ValueError:
+                completeness.append(f"{sid}: source telemetry coverage is incomplete.")
         target_states = list(db.scalars(select(DatasetStatus).where(DatasetStatus.subject == sid)))
         if len(source_states) != len(target_states):
             mismatches.append({"subject": sid, "dataset": "statuses", "reason": "status counts differ", "source_count": len(source_states), "target_count": len(target_states)})
@@ -88,7 +112,7 @@ def verify_weekend(db, source, store, event_id: str) -> dict:
                 except Exception as exc:
                     mismatches.append({"subject": sid, "dataset": "telemetry", "reason": type(exc).__name__, "identity": object_id})
             counts["telemetry_objects"] += 1
-    return {"event_id": event_id, "matched": not mismatches, "counts": counts, "mismatches": mismatches, "scope": "session data and telemetry only; operational data and UI require separate verification"}
+    return {"event_id": event_id, "matched": not mismatches, "complete_weekend": not completeness, "completeness_issues": completeness, "counts": counts, "mismatches": mismatches, "scope": "session data and telemetry only; reference data, operational data and UI require separate verification"}
 
 
 def main():
@@ -103,7 +127,7 @@ def main():
     with db_session() as db:
         result = verify_weekend(db, source, ObjectStore(), args.event)
     print(json.dumps(result, default=str, indent=2))
-    if not result["matched"]:
+    if not result["matched"] or not result["complete_weekend"]:
         sys.exit(1)
 
 

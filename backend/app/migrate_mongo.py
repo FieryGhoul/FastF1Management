@@ -221,6 +221,7 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--skip-s3", action="store_true")
     parser.add_argument("--include-operational", action="store_true", help="Archive legacy operational data and copy compatible administrator accounts")
+    parser.add_argument("--verified-event", help="Previously migrated complete weekend to re-verify before a full migration")
     args = parser.parse_args()
     uri = os.getenv("MONGO_SOURCE_URL")
     if not uri:
@@ -235,7 +236,19 @@ def main() -> None:
         raise SystemExit("--include-operational is only supported during a full migration with object storage.")
     if not (args.pilot_session or args.pilot_event) and ((report["unmapped_operational"] and not args.include_operational) or report["unknown_nonempty"] or report["artifacts_without_session"] or report["unrecognized_status_subjects"] or report["orphaned_session_statuses"] or report["orphaned_session_documents"]):
         raise SystemExit("Full migration is blocked: source has unmapped data. Run --dry-run and resolve every reported collection before continuing.")
+    if not (args.pilot_session or args.pilot_event) and not args.verified_event:
+        raise SystemExit("Full migration requires --verified-event identifying a previously migrated complete weekend.")
     require_current_schema(); store = None if args.skip_s3 else ObjectStore()
+    if not (args.pilot_session or args.pilot_event):
+        from .verify_migration import verify_weekend
+        with db_session() as db:
+            try:
+                pilot_report = verify_weekend(db, source, store, args.verified_event)
+            except ValueError as exc:
+                raise SystemExit(f"Pilot verification failed: {exc}") from exc
+        if not pilot_report["matched"] or not pilot_report["complete_weekend"]:
+            print(json.dumps(pilot_report, default=str, indent=2))
+            raise SystemExit("Full migration blocked: the pilot weekend did not pass verification.")
     with db_session() as db:
         result = migrate_reference(db, source)
         result.update(migrate_sessions(db, source, store, args.pilot_session, args.pilot_event))

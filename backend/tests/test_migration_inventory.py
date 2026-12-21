@@ -41,3 +41,29 @@ def test_full_migration_refuses_skipping_objects(monkeypatch):
     monkeypatch.setattr("sys.argv", ["migrate_mongo", "--skip-s3"])
     with pytest.raises(SystemExit, match="limited to pilot"):
         migrate_mongo.main()
+
+
+def test_full_migration_requires_a_verified_weekend(monkeypatch):
+    client = mongomock.MongoClient()
+    monkeypatch.setattr(migrate_mongo, "MongoClient", lambda *args, **kwargs: client)
+    monkeypatch.setattr(migrate_mongo, "require_current_schema", lambda: pytest.fail("database must not be modified"))
+    monkeypatch.setenv("MONGO_SOURCE_URL", "mongodb://unused")
+    monkeypatch.setattr("sys.argv", ["migrate_mongo"])
+    with pytest.raises(SystemExit, match="requires --verified-event"):
+        migrate_mongo.main()
+
+
+def test_full_migration_refuses_incomplete_pilot_before_writing(monkeypatch):
+    from contextlib import nullcontext
+    from app import verify_migration
+    client = mongomock.MongoClient()
+    monkeypatch.setattr(migrate_mongo, "MongoClient", lambda *args, **kwargs: client)
+    monkeypatch.setattr(migrate_mongo, "require_current_schema", lambda: None)
+    monkeypatch.setattr(migrate_mongo, "ObjectStore", lambda: object())
+    monkeypatch.setattr(migrate_mongo, "db_session", lambda: nullcontext(object()))
+    monkeypatch.setattr(migrate_mongo, "migrate_reference", lambda *args: pytest.fail("full migration must not begin"))
+    monkeypatch.setattr(verify_migration, "verify_weekend", lambda *args: {"matched": True, "complete_weekend": False})
+    monkeypatch.setenv("MONGO_SOURCE_URL", "mongodb://unused")
+    monkeypatch.setattr("sys.argv", ["migrate_mongo", "--verified-event", "2025-1"])
+    with pytest.raises(SystemExit, match="pilot weekend did not pass"):
+        migrate_mongo.main()

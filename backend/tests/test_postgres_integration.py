@@ -88,6 +88,33 @@ def test_migration_retries_preserve_session_records():
             db.rollback()
 
 
+def test_weekend_completeness_requires_terminal_datasets_and_race_results():
+    from sqlalchemy.orm import Session as DBSession
+    from app.database import engine
+    from app.verify_migration import verify_weekend
+
+    source = mongomock.MongoClient(tz_aware=True).race_data
+    source.seasons.insert_one({"_id": 2021, "year": 2021})
+    source.events.insert_one({"_id": "2021-88", "id": "2021-88", "season": 2021, "round": 88, "name": "Test", "sessions": [{"id": "2021-88-R", "code": "R"}]})
+    source.sessions.insert_one({"_id": "2021-88-R", "event_id": "2021-88", "season": 2021, "round": 88, "code": "R", "starts_at": "2021-01-01T12:00:00Z"})
+    source.results.insert_one({"_id": "r1", "session_id": "2021-88-R", "Position": 1})
+    for dataset in ("summary", "results", "laps", "strategy", "weather", "race-control", "telemetry"):
+        source.dataset_status.insert_one({"subject": "2021-88-R", "dataset": dataset, "availability": "available" if dataset in {"summary", "results"} else "unavailable", "source": "test", "last_synced_at": utcnow()})
+    init_database()
+    with DBSession(engine()) as db:
+        try:
+            migrate_reference(db, source)
+            migrate_sessions(db, source, None, None, "2021-88")
+            report = verify_weekend(db, source, None, "2021-88")
+            assert report["matched"] is True and report["complete_weekend"] is True
+            source.results.delete_many({})
+            report = verify_weekend(db, source, None, "2021-88")
+            assert report["complete_weekend"] is False
+            assert any("classification" in issue for issue in report["completeness_issues"])
+        finally:
+            db.rollback()
+
+
 def test_postgres_read_routes_use_imported_records(monkeypatch):
     import gzip
     from bson import json_util

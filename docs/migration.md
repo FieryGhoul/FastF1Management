@@ -35,7 +35,7 @@ $env:DATABASE_URL = 'postgresql+psycopg://...'
 python -m app.migrate_mongo --dry-run
 python -m app.migrate_mongo --pilot-event 2025-1
 python -m app.verify_migration --event 2025-1
-python -m app.migrate_mongo
+python -m app.migrate_mongo --verified-event 2025-1 --include-operational
 ```
 
 `--dry-run` inventories collection counts and identifier relationships. The current pilot attempts all sessions in one event,
@@ -74,7 +74,14 @@ the old deployment intact and do not change DNS until the new service passes
 these checks. Rollback means routing traffic back to the old deployment; no
 Mongo data is modified by this command.
 
-The verification command is read-only and exits nonzero on mismatches. It
+The verification command is read-only and exits nonzero on mismatches or an
+incomplete weekend. A full migration requires `--verified-event` and repeats
+this check against the current source and destination before making changes.
+It requires the stored session IDs to match the source event schedule, a past
+race with a classification, terminal statuses for the six core datasets, and
+a terminal telemetry status for races since 2018. "Complete" is relative to
+the source's recorded schedule; it does not prove the source itself contains
+every upstream session or dataset. The check
 compares event and session payloads, session record identities and values,
 artifact payloads, status timestamps/checksums, and telemetry object contents
 and counts. Run it against a quiescent or consistent source snapshot; changes

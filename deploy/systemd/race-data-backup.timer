@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule the daily Race Data PostgreSQL backup
+
+[Timer]
+OnCalendar=*-*-* 03:17:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+Unit=race-data-backup.service
+
+[Install]
+WantedBy=timers.target

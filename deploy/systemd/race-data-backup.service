@@ -1,0 +1,14 @@
+[Unit]
+Description=Back up Race Data PostgreSQL database to private object storage
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+# This file contains only the Compose project name and absolute paths.
+EnvironmentFile=/etc/race-data/backup.env
+WorkingDirectory=/opt/race-data
+ExecStart=/usr/bin/docker compose --project-name ${F1_PROJECT} --file ${F1_COMPOSE_FILE} exec --no-TTY api python -m app.backup backup
+TimeoutStartSec=2h
+StandardOutput=journal
+StandardError=journal

@@ -4,10 +4,13 @@
 > describe the MongoDB application, which remains the default. To try the new
 > stack locally, run `docker compose -p f1-postgres-preview -f docker-compose.postgres.yml up --build -d`
 > and open `http://localhost:8081`. Its scheduler contacts upstream services.
-> PostgreSQL and the FastF1 cache persist in Docker volumes, but the local Moto
-> S3 emulator keeps objects **only in memory**: restarting it loses telemetry
-> objects while database references remain. Use this preview only with
-> disposable data; it is not a deployment or backup solution. See
+> PostgreSQL, the FastF1 cache, and local object data persist in Docker volumes.
+> The local object store is for development, not a backup or production S3.
+> A normal container restart was tested, but its file backend warns that host
+> crashes may lose recent directory updates; crash durability is not verified.
+> An older preview used an in-memory Moto store: copy any objects from that
+> store before replacing it, because restarting that old container loses them.
+> See
 > [migration notes](docs/migration.md) for current limitations.
 
 A Formula 1 data platform built with React, TypeScript, FastAPI, MongoDB and FastF1 3.8. The active application contains no SQL datastore or SQL migration layer.

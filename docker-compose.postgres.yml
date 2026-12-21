@@ -1,4 +1,4 @@
-# Local preview only. Moto keeps objects in memory: restarting it loses data.
+# Local preview only. This is not a production object storage service.
 services:
   postgres:
     image: postgres:16
@@ -15,16 +15,25 @@ services:
       - postgres_preview_data:/var/lib/postgresql/data
 
   object-store:
-    image: motoserver/moto:5.2.7
+    image: zenko/cloudserver@sha256:b53e57829cf7df357323e60a19c9f98d2218f1b7ccb1d7cea5761a5a227a9ee3
     environment:
-      MOTO_PORT: "5000"
+      S3DATA: file
+      S3METADATA: file
+      S3DATAPATH: /data
+      S3METADATAPATH: /metadata
+      SCALITY_ACCESS_KEY_ID: local-test
+      SCALITY_SECRET_ACCESS_KEY: local-test
+      ENDPOINT: object-store
+    volumes:
+      - object_preview_data:/data
+      - object_preview_metadata:/metadata
 
   migrate:
     build: ./backend
     command: python -m alembic upgrade head
     environment: &backend-env
       DATABASE_URL: postgresql+psycopg://race:${POSTGRES_PASSWORD:-race-local}@postgres:5432/race_data
-      S3_ENDPOINT_URL: http://object-store:5000
+      S3_ENDPOINT_URL: http://object-store:8000
       S3_REGION: us-east-1
       S3_BUCKET: race-data-local
       AWS_ACCESS_KEY_ID: local-test
@@ -95,3 +104,5 @@ services:
 volumes:
   postgres_preview_data:
   fastf1_preview_cache:
+  object_preview_data:
+  object_preview_metadata:

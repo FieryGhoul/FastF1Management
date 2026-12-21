@@ -27,6 +27,11 @@ def main():
             if attempt == 29:
                 raise
             time.sleep(1)
+        except ClientError as error:
+            code = str(error.response.get("Error", {}).get("Code", ""))
+            if code not in {"500", "503", "InternalError", "ServiceUnavailable"} or attempt == 29:
+                raise
+            time.sleep(1)
 
 
 if __name__ == "__main__":

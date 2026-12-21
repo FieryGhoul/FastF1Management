@@ -35,10 +35,37 @@ queue for the initial deployment.
 
 ## Backup and recovery
 
-Run daily `pg_dump --format=custom`, encrypt the output before upload, and keep
-at least 30 daily recovery points through an S3 lifecycle rule. Quarterly, or
-before a production cutover, restore into a clean PostgreSQL database, run
-migrations, start the API, and record the elapsed restore time and row counts.
+The experimental backup utility uses PostgreSQL 16 `pg_dump` in custom format,
+uploads to `<S3_PREFIX>/backups/postgres/` with S3 SSE-S3 encryption, and stores
+a SHA-256 digest in object metadata. It creates a temporary local dump, which
+is removed after upload; ensure the host disk is protected and has enough free
+space. The application image contains PostgreSQL 16 utilities; confirm tool
+compatibility before changing the PostgreSQL server major version.
+
+From the backend container, run `python -m app.backup backup`. Record the
+returned bucket, key, digest, size and duration in operator logs. Configure a
+daily systemd timer or cron job when deploying; this repository does not yet
+install one. Grant backup upload and restore read permissions for the backup
+prefix and configure a 30-day S3 lifecycle rule after cost review. The backup
+is not encrypted before upload: TLS in transit, SSE-S3 at rest, and host disk
+protection are required.
+
+Restore only into a separately created, isolated, empty database. Set
+`RESTORE_DATABASE_URL` through the operator's secret mechanism and run
+`python -m app.backup restore --key <recorded-object-key>` in the backend
+container. The utility verifies object length/digest, rejects non-empty or
+matching configured source databases, and uses a single restore transaction.
+It does not protect against another client writing to the target concurrently;
+keep the restore target isolated. If the restored database contains S3 object
+references, the corresponding telemetry objects must also still exist.
+
+Local verification on 2026-12-21: a 63,583-byte dump was restored from the
+local S3 emulator into a separate PostgreSQL 16 database in 0.339 seconds.
+Alembic revision and counts matched for seasons (1), events (23), sessions
+(115), and jobs (137). A second restore into that non-empty target was rejected.
+This is a small local fixture, not an AWS restore-time estimate or a complete
+data-integrity audit. The first trial used PostgreSQL 17 utilities against a
+PostgreSQL 16 server and failed; the replacement dump used version 16 tools.
 
 ## Capacity gate
 

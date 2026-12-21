@@ -264,9 +264,20 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
             queue_job(db, "session", f"session:{session_id}", {"session_id": session_id}, priority=100000)
         assert process_next(FailedAdapter()) is True
         with db_session() as db:
-            assert db.query(IngestionJob).filter_by(key=f"session:{session_id}", status="queued").count() == 1
+            retry = db.query(IngestionJob).filter_by(key=f"session:{session_id}", status="queued").one()
             assert db.query(SessionRecord).filter_by(session_id=session_id, kind="lap").count() == 1
             assert db.query(DatasetStatus).filter_by(subject=session_id, dataset="laps").one().availability == "available"
+            retry.scheduled_for = utcnow()
+        class CoreUnavailableAdapter(Adapter):
+            def session_bundle(self, session_id):
+                result = super().session_bundle(session_id)
+                result["results"] = {"availability": "unavailable", "source": "test", "data": []}
+                return result
+        assert process_next(CoreUnavailableAdapter()) is True
+        with db_session() as db:
+            retry = db.query(IngestionJob).filter_by(key=f"session:{session_id}", status="queued").one()
+            assert retry.attempts == 2 and "Core session data is unavailable" in retry.error
+            assert db.query(DatasetStatus).filter_by(subject=session_id, dataset="results").one().availability == "available"
         moto_server = pytest.importorskip("moto.server")
         import boto3
         import gzip
@@ -342,6 +353,33 @@ def test_scheduler_waits_for_session_and_deduplicates_jobs():
             assert db.query(IngestionJob).filter_by(kind="session", status="queued").count() == 5
         finally:
             db.rollback()
+
+
+def test_worker_lock_and_cooldown_prevent_concurrent_or_rapid_imports():
+    from sqlalchemy import text
+    from app.database import engine
+    from app.postgres_worker import WORKER_LOCK_ID, process_next
+
+    init_database()
+    queued_key, completed_key = "test:serialized-queued", "test:serialized-completed"
+    with db_session() as db:
+        db.add(IngestionJob(kind="season", key=queued_key, payload={"season": 2020}, priority=100001))
+        db.add(IngestionJob(kind="season", key=completed_key, payload={"season": 2020}, status="completed", attempts=1, updated_at=utcnow()))
+    try:
+        with engine().connect() as connection:
+            assert connection.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": WORKER_LOCK_ID}).scalar_one()
+            connection.commit()
+            try:
+                assert process_next(object()) is False
+            finally:
+                connection.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": WORKER_LOCK_ID})
+                connection.commit()
+        assert process_next(object(), min_interval_seconds=60) is False
+        with db_session() as db:
+            assert db.query(IngestionJob).filter_by(key=queued_key).one().attempts == 0
+    finally:
+        with db_session() as db:
+            db.execute(delete(IngestionJob).where(IngestionJob.key.in_((queued_key, completed_key))))
 
 
 def test_postgres_admin_authentication_and_csrf():

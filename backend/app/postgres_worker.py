@@ -5,13 +5,16 @@ import threading
 import time
 from datetime import timedelta
 
+from sqlalchemy import func, select, text
+
 from .config import get_settings
-from .database import IngestionJob, claim_job, db_session, recover_stale_jobs, utcnow
+from .database import IngestionJob, claim_job, db_session, engine, recover_stale_jobs, utcnow
 from .fastf1_adapter import FastF1Adapter
 from .postgres_ingestion import fetch_season, persist_season, persist_session, persist_track, publish_telemetry, stage_telemetry
 
 logger = logging.getLogger("postgres-worker")
 LEASE = timedelta(minutes=15)
+WORKER_LOCK_ID = 725583928201
 
 
 def heartbeat(job_id, attempt, stop):
@@ -27,9 +30,32 @@ def heartbeat(job_id, attempt, stop):
             logger.exception("Job heartbeat failed")
 
 
-def process_next(adapter):
+def process_next(adapter, min_interval_seconds=0):
+    """Serialize FastF1 work across workers sharing this PostgreSQL database."""
+    with engine().connect() as lock_connection:
+        acquired = lock_connection.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": WORKER_LOCK_ID}).scalar_one()
+        lock_connection.commit()
+        if not acquired:
+            return False
+        try:
+            return _process_next_locked(adapter, max(0, min_interval_seconds))
+        finally:
+            try:
+                lock_connection.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": WORKER_LOCK_ID})
+                lock_connection.commit()
+            except Exception:
+                # Never return a connection with an unknown session lock to the pool.
+                lock_connection.invalidate()
+                logger.exception("Could not release PostgreSQL worker lock")
+
+
+def _process_next_locked(adapter, min_interval_seconds):
     with db_session() as db:
         recover_stale_jobs(db, kinds=("season", "session", "telemetry", "track"))
+        if min_interval_seconds:
+            last = db.scalar(select(func.max(IngestionJob.updated_at)).where(IngestionJob.attempts > 0, IngestionJob.status.in_(("queued", "completed", "failed"))))
+            if last and utcnow() < last + timedelta(seconds=min_interval_seconds):
+                return False
         job = claim_job(db, lease=LEASE, kinds=("season", "session", "telemetry", "track"))
         if job is None:
             return False
@@ -42,6 +68,9 @@ def process_next(adapter):
             bundle = fetch_season(adapter, int(payload["season"]))
         elif kind == "session":
             bundle = adapter.session_bundle(payload["session_id"])
+            year = int(payload["session_id"].split("-", 1)[0])
+            if year >= 2018 and any(bundle.get(dataset, {}).get("availability") != "available" for dataset in ("summary", "results")):
+                raise RuntimeError("Core session data is unavailable; retrying instead of publishing a partial import")
         elif kind == "track":
             bundle = adapter.session_artifact(payload["session_id"], "track", {})
         else:
@@ -79,8 +108,8 @@ def main():
     settings = get_settings()
     adapter = FastF1Adapter(settings.fastf1_cache)
     while True:
-        if not process_next(adapter):
-            time.sleep(settings.worker_poll_seconds)
+        if not process_next(adapter, min_interval_seconds=settings.worker_min_job_interval_seconds):
+            time.sleep(max(1, settings.worker_poll_seconds))
 
 
 if __name__ == "__main__":

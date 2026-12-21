@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     session_days: int = 7
     worker_poll_seconds: float = 1.0
+    worker_min_job_interval_seconds: float = 30.0
     scheduler_poll_seconds: float = 60.0
     historical_backfill_enabled: bool = False
     historical_backfill_start: int = 1950

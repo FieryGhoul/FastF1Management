@@ -20,6 +20,15 @@ separate process to enqueue current-season refreshes. The scheduler does not
 yet handle historical backfill or automatic telemetry backfill. Do not enable this
 mode in production.
 
+Workers using the same PostgreSQL database serialize imports with a database
+advisory lock. The default `WORKER_MIN_JOB_INTERVAL_SECONDS=30` adds a pause
+between completed or failed job attempts, including after restarts. This limits
+job starts, not individual FastF1/Jolpica HTTP calls, and does not coordinate
+other applications or workers using another database. It is not evidence of
+compliance with an upstream rate limit; measure actual upstream calls and
+respect the providers' published limits before production use. The previously
+created local preview backlog remains paused and is not automatically removed.
+
 The experimental `uvicorn app.postgres_main:app` entry point uses PostgreSQL
 without connecting to MongoDB and includes PostgreSQL admin authentication and
 supported job operations. It is not production ready: historical backfill,

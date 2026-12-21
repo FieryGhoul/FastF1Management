@@ -192,6 +192,7 @@ class IngestionJob(Base, Timestamped):
     __table_args__ = (
         Index("uq_job_active_key", "key", unique=True, postgresql_where=text("status IN ('queued', 'running')")),
         Index("ix_job_claim", "status", "priority", "scheduled_for", "created_at"),
+        Index("ix_job_last_attempt", "updated_at", postgresql_where=text("attempts > 0 AND status IN ('queued', 'completed', 'failed')")),
     )
 
 

@@ -248,6 +248,9 @@ def session_artifact(session_id: str, kind: Literal["summary", "results", "laps"
         records = list(db.scalars(select(SessionRecord).where(SessionRecord.session_id == session_id, SessionRecord.kind == record_kind).order_by(SessionRecord.position.asc().nullslast(), SessionRecord.identity)))
         if records:
             return {"availability": "available", "unavailable_reason": None, "data": [record.payload for record in records], "source": "PostgreSQL", "updated_at": status.last_synced_at if status else None}
+    pending = None
+    if session.starts_at and now >= session.starts_at + timedelta(hours=4 if session.code == "R" else 2, minutes=90):
+        pending = queue_job(db, "session", f"session:{session_id}", {"session_id": session_id}, priority=100)
     if kind == "summary":
         return {"availability": "available", "unavailable_reason": None, "data": {"name": session.payload.get("name"), "date": session.payload.get("starts_at"), "event": session.payload.get("event_name"), "country": session.payload.get("country"), "location": session.payload.get("location"), "total_laps": None, "drivers": []}, "source": "PostgreSQL calendar", "updated_at": session.payload.get("synced_at")}
     if kind == "track":
@@ -255,4 +258,4 @@ def session_artifact(session_id: str, kind: Literal["summary", "results", "laps"
         circuit = db.get(Circuit, event.circuit_id) if event and event.circuit_id else None
         if circuit and circuit.payload.get("map_data"):
             return {"availability": "available", "unavailable_reason": None, "data": circuit.payload["map_data"], "source": "PostgreSQL circuit map"}
-    return {"availability": "awaiting_data", "unavailable_reason": "This dataset has not been imported yet.", "data": [], "source": "PostgreSQL"}
+    return {"availability": "awaiting_data", "unavailable_reason": "This dataset has not been imported yet.", "data": [], "source": "PostgreSQL", "job_id": pending.id if pending else None, "status": pending.status if pending else None}

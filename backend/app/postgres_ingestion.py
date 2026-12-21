@@ -1,10 +1,13 @@
 """Transactional PostgreSQL ingestion; never called from a page request."""
+import hashlib
+import json
 from datetime import datetime, timezone
 
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
-from .contracts import driver_role, is_reserve_driver
-from .database import Constructor, DatasetStatus, Driver, Event, Season, Session, Standing, utcnow
+from .contracts import artifact_key, driver_role, is_reserve_driver
+from .database import Artifact, Constructor, DatasetStatus, Driver, Event, Season, Session, SessionRecord, Standing, utcnow
 from .serialization import clean
 
 
@@ -50,3 +53,54 @@ def persist_season(db, year, bundle):
     for dataset in ("calendar", "drivers", "constructors", "drivers_standings", "constructors_standings"):
         upsert(db, DatasetStatus, {"id": f"{year}:{dataset}", "subject": str(year), "dataset": dataset, "availability": "available", "source": "FastF1 Jolpica", "last_synced_at": now})
     return {"events": len(events), "drivers": len(bundle["drivers"]), "constructors": len(bundle["constructors"])}
+
+
+def persist_session(db, session_id, bundle):
+    """Publish a complete session bundle atomically or leave its old data intact."""
+    session = db.get(Session, session_id)
+    if session is None:
+        raise ValueError(f"Unknown session: {session_id}")
+    expected = {"summary", "results", "laps", "strategy", "weather", "race-control"}
+    if not expected.issubset(bundle):
+        raise ValueError("Session bundle is incomplete")
+    now = utcnow()
+    driver_codes = {row.driver_id: row.payload.get("driverCode") or row.driver_id for row in db.scalars(select(Driver).where(Driver.season == session.season))}
+    kinds = {"results": "result", "laps": "lap", "strategy": "strategy", "weather": "weather", "race-control": "race-control"}
+    counts = {}
+    for kind in sorted(expected):
+        envelope = clean(bundle[kind])
+        if not isinstance(envelope, dict) or envelope.get("availability") not in {"available", "unavailable"}:
+            raise ValueError(f"Invalid session dataset: {kind}")
+        previous = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == kind))
+        if previous and previous.availability == "available" and envelope["availability"] != "available":
+            raise RuntimeError(f"Refusing to replace available {kind} with unavailable data")
+        data = envelope.get("data")
+        if kind in kinds and envelope["availability"] == "available" and not isinstance(data, list):
+            raise ValueError(f"Expected list for {kind}")
+        if isinstance(data, list):
+            for row in data:
+                driver_id = row.get("DriverId") or row.get("driverId")
+                if driver_id and (not row.get("Driver") or row.get("Driver") == driver_id):
+                    row["Driver"] = driver_codes.get(str(driver_id), str(driver_id))
+        if kind == "summary" and isinstance(data, dict):
+            for target, source in (("name", "name"), ("date", "starts_at"), ("event", "event_name"), ("country", "country"), ("location", "location")):
+                data[target] = data.get(target) or session.payload.get(source)
+        if kind in kinds:
+            record_kind = kinds[kind]
+            db.execute(delete(SessionRecord).where(SessionRecord.session_id == session_id, SessionRecord.kind == record_kind))
+            for index, row in enumerate(data if isinstance(data, list) else []):
+                row = dict(row)
+                row["session_id"] = session_id
+                identity = str(index)
+                position = row.get("Position")
+                try:
+                    position = int(position) if position is not None else None
+                except (ValueError, TypeError, OverflowError):
+                    position = None
+                db.add(SessionRecord(id=f"{session_id}:{record_kind}:{identity}", session_id=session_id, kind=record_kind, identity=identity, position=position, driver_code=row.get("Driver"), payload=row))
+            counts[kind] = len(data) if isinstance(data, list) else 0
+        artifact_id = artifact_key(session_id, kind, {})
+        upsert(db, Artifact, {"id": artifact_id, "session_id": session_id, "kind": kind, "payload": {"session_id": session_id, "kind": kind, "options": {}, "payload": envelope}})
+        checksum = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+        upsert(db, DatasetStatus, {"id": f"{session_id}:{kind}", "subject": session_id, "dataset": kind, "availability": envelope["availability"], "source": envelope.get("source") or "FastF1", "unavailable_reason": envelope.get("unavailable_reason"), "checksum": checksum, "last_synced_at": now})
+    return counts

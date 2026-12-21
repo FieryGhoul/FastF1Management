@@ -155,6 +155,8 @@ def test_season_worker_publishes_data_and_completes_job():
             return [{"constructorId": "worker-test", "constructorName": "Test"}]
         def standings(self, year, kind):
             return [{"position": 1}]
+        def session_bundle(self, session_id):
+            return {kind: {"availability": "available", "source": "test", "data": ({"name": "Race"} if kind == "summary" else [{"DriverId": "worker-test", "LapNumber": 1}] if kind == "laps" else [])} for kind in ("summary", "results", "laps", "strategy", "weather", "race-control")}
 
     year = 2199
     key = "integration-test:season-worker"
@@ -171,10 +173,34 @@ def test_season_worker_publishes_data_and_completes_job():
             assert db.get(Season, year).payload["event_count"] == 1
             assert db.get(Session, f"{year}-1-R").event_id == f"{year}-1"
             assert db.query(DatasetStatus).filter_by(subject=str(year), dataset="calendar").one().availability == "available"
+        session_id = f"{year}-1-R"
+        for _ in range(2):
+            with db_session() as db:
+                queue_job(db, "session", f"session:{session_id}", {"session_id": session_id}, priority=100000)
+            assert process_next(Adapter()) is True
+        with db_session() as db:
+            assert db.query(SessionRecord).filter_by(session_id=session_id, kind="lap").count() == 1
+            assert db.query(SessionRecord).filter_by(session_id=session_id, kind="lap").one().payload["Driver"] == "TST"
+        class FailedAdapter(Adapter):
+            def session_bundle(self, session_id):
+                result = super().session_bundle(session_id)
+                result["laps"] = {"availability": "unavailable", "source": "test", "data": []}
+                return result
+        with db_session() as db:
+            queue_job(db, "session", f"session:{session_id}", {"session_id": session_id}, priority=100000)
+        assert process_next(FailedAdapter()) is True
+        with db_session() as db:
+            assert db.query(IngestionJob).filter_by(key=f"session:{session_id}", status="queued").count() == 1
+            assert db.query(SessionRecord).filter_by(session_id=session_id, kind="lap").count() == 1
+            assert db.query(DatasetStatus).filter_by(subject=session_id, dataset="laps").one().availability == "available"
     finally:
         with db_session() as db:
             db.execute(delete(IngestionJob).where(IngestionJob.key == key))
+            db.execute(delete(IngestionJob).where(IngestionJob.key == f"session:{year}-1-R"))
             db.execute(delete(DatasetStatus).where(DatasetStatus.subject == str(year)))
+            db.execute(delete(DatasetStatus).where(DatasetStatus.subject == f"{year}-1-R"))
+            db.execute(delete(SessionRecord).where(SessionRecord.session_id == f"{year}-1-R"))
+            db.execute(delete(Artifact).where(Artifact.session_id == f"{year}-1-R"))
             for model in (Session, Event, Driver, Constructor, Standing):
                 db.execute(delete(model).where(model.season == year))
             db.execute(delete(Season).where(Season.year == year))

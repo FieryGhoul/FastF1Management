@@ -158,13 +158,21 @@ def test_postgres_read_routes_use_imported_records(monkeypatch):
             migrate_sessions(db, source, None, "2020-99-R")
             telemetry_data = gzip.compress(json_util.dumps({"driver": "TST", "lap": 2, "lap_time": 90000, "points": [{"Time": i, "Distance": i, "Speed": 100} for i in range(1600)]}).encode(), mtime=0)
             class FakeStore:
+                seen = []
                 def read(self, row):
+                    self.seen.append(row.id)
                     return telemetry_data
             monkeypatch.setattr(postgres_read, "ObjectStore", FakeStore)
             obj = S3Object(id="test-object", bucket="test", object_key="test-object", sha256="0" * 64, byte_size=len(telemetry_data), content_type="application/gzip")
             db.add(obj)
+            db.add_all([S3Object(id=f"test-object-{suffix}", bucket="test", object_key=f"test-object-{suffix}", sha256="0" * 64, byte_size=len(telemetry_data), content_type="application/gzip") for suffix in ("slower", "invalid", "other")])
             db.flush()
             db.add(Artifact(id="test-telemetry", session_id="2020-99-R", kind="telemetry-lap", object_id=obj.id, payload={"driver": "TST", "lap": 2, "lap_time": 90000}))
+            db.add_all([
+                Artifact(id="test-telemetry-slower", session_id="2020-99-R", kind="telemetry-lap", object_id="test-object-slower", payload={"driver": "TST", "lap": 1, "lap_time": 95000}),
+                Artifact(id="test-telemetry-invalid", session_id="2020-99-R", kind="telemetry-lap", object_id="test-object-invalid", payload={"driver": "TST", "lap": 3, "lap_time": "invalid"}),
+                Artifact(id="test-telemetry-other", session_id="2020-99-R", kind="telemetry-lap", object_id="test-object-other", payload={"driver": "OTH", "lap": 1, "lap_time": None}),
+            ])
             db.add(DatasetStatus(id="test-telemetry-status", subject="2020-99-R", dataset="telemetry", availability="available", source="test", last_synced_at=utcnow()))
             db.flush()
             app = FastAPI()
@@ -194,11 +202,20 @@ def test_postgres_read_routes_use_imported_records(monkeypatch):
                 available = client.get("/api/v1/sessions/2020-99-R/availability").json()["data"]
                 assert {"Results", "Laps", "Telemetry", "Track"}.issubset(set(available["tabs"]))
                 roster = client.get("/api/v1/sessions/2020-99-R/drivers").json()["data"]
-                assert roster[0]["full_name"] == "Test Driver" and roster[0]["telemetry_available"] and roster[0]["is_default"]
+                test_driver = next(row for row in roster if row["code"] == "TST")
+                assert test_driver["full_name"] == "Test Driver" and test_driver["telemetry_available"] and test_driver["is_default"]
                 telemetry = client.get("/api/v1/sessions/2020-99-R/telemetry?drivers=TST&laps=2&channels=Speed").json()
                 assert telemetry["availability"] == "available"
                 assert telemetry["data"]["traces"][0]["returned_point_count"] == 800
                 assert telemetry["data"]["traces"][0]["points"][0]["Speed"] == 100
+                assert client.get("/api/v1/sessions/2020-99-R/telemetry?drivers=tst&laps=fastest").json()["availability"] == "available"
+                assert client.get("/api/v1/sessions/2020-99-R/telemetry?drivers=TST&laps=3").json()["availability"] == "available"
+                assert client.get("/api/v1/sessions/2020-99-R/telemetry?drivers=TST&laps=5").json()["availability"] == "unavailable"
+                assert client.get("/api/v1/sessions/2020-99-R/telemetry").json()["availability"] == "available"
+                assert FakeStore.seen == ["test-object", "test-object", "test-object-invalid", "test-object"]
+                comparison = client.get("/api/v1/sessions/2020-99-R/telemetry?drivers=TST,OTH&laps=fastest").json()
+                assert [trace["driver"] for trace in comparison["data"]["traces"]] == ["TST", "OTH"]
+                assert FakeStore.seen[-2:] == ["test-object", "test-object-other"]
                 assert client.get("/api/v1/sessions/2020-99-R/telemetry?laps=0").status_code == 422
                 status = db.query(DatasetStatus).filter_by(subject="2020-99-R", dataset="results").one()
                 status.availability = "awaiting_data"

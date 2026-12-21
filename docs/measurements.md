@@ -39,3 +39,18 @@ the scheduler queues a refresh roughly every six hours and the worker fetches
 it outside page requests. A failed refresh retains the previous index. The
 effect on first-request latency has not yet been measured against the legacy
 application.
+
+On 2026-12-21, a local PostgreSQL 16 synthetic comparison loaded 5,000 lap
+metadata rows in one transaction and selected the fastest lap for one driver.
+Both paths returned the same artifact. After two warm-up runs, 20 alternating
+samples gave these local Python/SQL selection timings:
+
+| Selection path | p50 | p95 |
+| --- | ---: | ---: |
+| Load every session artifact and select in Python | 79.366 ms | 103.384 ms |
+| Filter and select one artifact in PostgreSQL | 3.696 ms | 4.589 ms |
+
+The test excluded HTTP, S3 reads, telemetry decoding and browser rendering;
+its synthetic fixture was rolled back. It is not a production or complete
+race-page latency measurement. No new index was added for this change; test
+real workloads and query plans before drawing capacity conclusions.

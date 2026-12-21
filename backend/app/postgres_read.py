@@ -11,7 +11,7 @@ from typing import Literal
 import numpy as np
 from bson import json_util
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import Numeric, case, cast, func, select
 from sqlalchemy.orm import Session as DBSession
 
 from .contracts import driver_role, is_reserve_driver
@@ -256,23 +256,29 @@ def telemetry(session_id: str, drivers: str = "", laps: str = Query("fastest", m
             kind = "telemetry" if lap_state and lap_state.availability == "available" else "session"
             job = queue_on_demand(db, kind, f"{kind}:{session_id}", {"session_id": session_id}, priority=200)
         return {"availability": state.availability if state else "awaiting_data", "unavailable_reason": state.unavailable_reason if state else "Telemetry ingestion is not complete for this session.", "data": None, "source": state.source if state else "PostgreSQL", "updated_at": state.last_synced_at if state else None, "job_id": job.id if job else None, "status": job.status if job else None}
-    rows = list(db.scalars(select(Artifact).where(Artifact.session_id == session_id, Artifact.kind == "telemetry-lap", Artifact.object_id.is_not(None))))
-    def lap_time(row):
-        value = row.payload.get("lap_time")
-        return float(value) if isinstance(value, (int, float)) and math.isfinite(value) and value > 0 else float("inf")
+    base = select(Artifact).where(Artifact.session_id == session_id, Artifact.kind == "telemetry-lap", Artifact.object_id.is_not(None))
+    # Source metadata can contain missing or non-numeric times. Keep those
+    # last, rather than failing the whole request when casting JSON values.
+    time_value = case((func.jsonb_typeof(Artifact.payload["lap_time"]) == "number", cast(Artifact.payload["lap_time"].astext, Numeric)), else_=None)
+    valid_time = case((time_value > 0, time_value), else_=None)
+    ordering = (valid_time.asc().nullslast(), Artifact.id.asc())
     requested = [value.strip().upper() for value in drivers.split(",") if value.strip()][:2]
-    if not requested and rows:
-        fastest = min(rows, key=lap_time)
-        requested = [str(fastest.payload.get("driver") or "").upper()]
+    if not requested:
+        fastest = db.scalar(base.order_by(*ordering).limit(1))
+        if fastest:
+            requested = [str(fastest.payload.get("driver") or "").upper()]
     selected_channels = [item.strip() for item in channels.split(",") if item.strip() and len(item.strip()) <= 64][:64]
     all_channels = channels.strip().lower() in {"", "all", "*"}
     traces, available = [], set()
     store = None
     for code in requested:
-        matches = [row for row in rows if str(row.payload.get("driver") or "").upper() == code and (selection == "fastest" or row.payload.get("lap") == int(selection))]
-        if not matches:
+        query = base.where(func.upper(Artifact.payload["driver"].astext) == code)
+        if selection != "fastest":
+            lap_value = case((func.jsonb_typeof(Artifact.payload["lap"]) == "number", cast(Artifact.payload["lap"].astext, Numeric)), else_=None)
+            query = query.where(lap_value == int(selection))
+        row = db.scalar(query.order_by(*ordering).limit(1))
+        if row is None:
             continue
-        row = min(matches, key=lap_time)
         obj = db.get(S3Object, row.object_id)
         if obj is None:
             raise HTTPException(503, "Telemetry object metadata is missing")

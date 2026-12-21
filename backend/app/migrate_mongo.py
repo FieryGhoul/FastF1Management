@@ -32,7 +32,10 @@ def clean(value: Any) -> Any:
 
 def upsert(db, model, values: dict[str, Any], keys: list[str]) -> None:
     statement = insert(model).values(**values)
-    updates = {key: statement.excluded[key] for key in values if key not in keys and key not in {"created_at"}}
+    updates = {
+        getattr(model, key): statement.excluded[getattr(model, key).property.columns[0].name]
+        for key in values if key not in keys and key != "created_at"
+    }
     db.execute(statement.on_conflict_do_update(index_elements=keys, set_=updates))
 
 
@@ -54,9 +57,11 @@ def migrate_reference(db, source) -> dict[str, int]:
     return counts
 
 
-def migrate_sessions(db, source, store: ObjectStore | None, pilot_session: str | None) -> dict[str, int]:
+def migrate_sessions(db, source, store: ObjectStore | None, pilot_session: str | None, pilot_event: str | None = None) -> dict[str, int]:
     counts: dict[str, int] = {}
-    query = {"_id": pilot_session} if pilot_session else {}
+    query = {"_id": pilot_session} if pilot_session else {"event_id": pilot_event} if pilot_event else {}
+    if (pilot_session or pilot_event) and source.sessions.count_documents(query) == 0:
+        raise ValueError("Pilot selection matched no sessions; check the supplied ID")
     for doc in source.sessions.find(query):
         ident = str(doc.get("_id")); payload = clean(doc)
         upsert(db, Session, {"id": ident, "event_id": str(doc["event_id"]), "season": int(doc["season"]), "round_number": int(doc["round"]), "code": str(doc["code"]), "starts_at": doc.get("starts_at"), "payload": payload}, ["id"]); counts["sessions"] = counts.get("sessions", 0) + 1
@@ -82,7 +87,9 @@ def migrate_sessions(db, source, store: ObjectStore | None, pilot_session: str |
 def main() -> None:
     parser = argparse.ArgumentParser(description="Migrate MongoDB race data to PostgreSQL and private S3")
     parser.add_argument("--source-db", default=os.getenv("MONGO_SOURCE_DATABASE", "race_data"))
-    parser.add_argument("--pilot-session", help="Migrate one complete session before the full archive")
+    pilot = parser.add_mutually_exclusive_group()
+    pilot.add_argument("--pilot-session", help="Migrate one session")
+    pilot.add_argument("--pilot-event", help="Migrate all sessions belonging to one race weekend")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--skip-s3", action="store_true")
     args = parser.parse_args()
@@ -95,8 +102,8 @@ def main() -> None:
     init_database(); store = None if args.skip_s3 else ObjectStore()
     with db_session() as db:
         result = migrate_reference(db, source)
-        result.update(migrate_sessions(db, source, store, args.pilot_session))
-    print(json.dumps({"migrated": result, "pilot_session": args.pilot_session}, indent=2, default=str))
+        result.update(migrate_sessions(db, source, store, args.pilot_session, args.pilot_event))
+    print(json.dumps({"migrated": result, "pilot_session": args.pilot_session, "pilot_event": args.pilot_event}, indent=2, default=str))
 
 
 if __name__ == "__main__":

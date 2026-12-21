@@ -6,6 +6,9 @@ import pytest
 from sqlalchemy import delete
 
 from app.database import IngestionJob, claim_job, db_session, init_database, recover_stale_jobs, utcnow
+from app.migrate_mongo import migrate_reference, migrate_sessions
+from app.database import SessionRecord
+import mongomock
 
 
 pytestmark = pytest.mark.skipif(not os.getenv("F1_TEST_POSTGRES"), reason="requires a disposable PostgreSQL database")
@@ -31,3 +34,30 @@ def test_job_claim_and_expired_lease_recovery():
     finally:
         with db_session() as db:
             db.execute(delete(IngestionJob).where(IngestionJob.key == key))
+
+
+def test_migration_retries_preserve_session_records():
+    source = mongomock.MongoClient().race_data
+    source.seasons.insert_one({"_id": 2098, "year": 2098})
+    source.circuits.insert_one({"_id": "integration-circuit", "name": "Test"})
+    source.events.insert_one({"_id": "2098-1", "id": "2098-1", "season": 2098, "round": 1, "name": "Test", "circuit_slug": "integration-circuit"})
+    source.sessions.insert_one({"_id": "2098-1-R", "event_id": "2098-1", "season": 2098, "round": 1, "code": "R", "starts_at": "2098-03-01T14:00:00+00:00"})
+    source.sessions.insert_one({"_id": "2098-1-Q", "event_id": "2098-1", "season": 2098, "round": 1, "code": "Q"})
+    source.race_control_messages.insert_many([
+        {"_id": "message-a", "session_id": "2098-1-R", "Time": "00:01", "Message": "One"},
+        {"_id": "message-b", "session_id": "2098-1-R", "Time": "00:01", "Message": "Two"},
+    ])
+    # Roll back the entire fixture so this test never changes retained data.
+    from app.database import engine
+    from sqlalchemy.orm import Session as DBSession
+    with DBSession(engine()) as db:
+        try:
+            for _ in range(2):
+                migrate_reference(db, source)
+                counts = migrate_sessions(db, source, None, None, "2098-1")
+                assert counts["sessions"] == 2
+            assert db.query(SessionRecord).filter_by(session_id="2098-1-R").count() == 2
+            with pytest.raises(ValueError, match="matched no sessions"):
+                migrate_sessions(db, source, None, None, "missing")
+        finally:
+            db.rollback()

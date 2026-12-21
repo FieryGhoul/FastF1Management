@@ -11,11 +11,11 @@ cd backend
 $env:MONGO_SOURCE_URL = 'mongodb+srv://readonly:...'
 $env:DATABASE_URL = 'postgresql+psycopg://...'
 python -m app.migrate_mongo --dry-run
-python -m app.migrate_mongo --pilot-session 2025-1-R
+python -m app.migrate_mongo --pilot-event 2025-1
 python -m app.migrate_mongo
 ```
 
-`--dry-run` only reports collection counts. The current pilot attempts one session,
+`--dry-run` only reports collection counts. The current pilot attempts all sessions in one event,
 its results/laps/strategy/weather/race-control rows and compressed telemetry
 objects. It can be rerun: primary keys, natural unique constraints and
 checksum-addressed S3 keys make the operation idempotent.

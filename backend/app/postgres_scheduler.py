@@ -1,0 +1,62 @@
+"""Schedule current-season imports using PostgreSQL; no FastF1 page requests."""
+import json
+import logging
+import time
+from datetime import timedelta
+
+from sqlalchemy import select
+
+from .config import get_settings
+from .database import DatasetStatus, IngestionJob, Session, db_session, queue_job, utcnow
+
+logger = logging.getLogger("postgres-scheduler")
+
+
+def needs_refresh(state, now, interval):
+    return state is None or state.last_synced_at is None or now - state.last_synced_at >= interval
+
+
+def queue_unless_failed(db, kind, key, payload, priority=0):
+    latest = db.scalar(select(IngestionJob).where(IngestionJob.key == key).order_by(IngestionJob.created_at.desc()).limit(1))
+    # Exhausted work needs operator attention; do not silently reset attempts.
+    if latest and latest.status == "failed":
+        return False
+    queue_job(db, kind, key, payload, priority=priority)
+    return True
+
+
+def schedule_once(db, now=None):
+    now = now or utcnow()
+    sessions = list(db.scalars(select(Session).where(Session.season == now.year, Session.starts_at.is_not(None))))
+    near_event = any(abs((session.starts_at - now).total_seconds()) <= 36 * 3600 for session in sessions)
+    calendar = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == str(now.year), DatasetStatus.dataset == "calendar"))
+    counts = {"season": 0, "session": 0}
+    if needs_refresh(calendar, now, timedelta(minutes=5) if near_event else timedelta(hours=6)):
+        counts["season"] += int(queue_unless_failed(db, "season", f"season:{now.year}", {"season": now.year}))
+    for session in sessions:
+        end = session.starts_at + timedelta(hours=4 if session.code == "R" else 2)
+        if now < end + timedelta(minutes=30):
+            continue
+        state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session.id, DatasetStatus.dataset == "summary"))
+        # A finished session receives refreshes for 24 hours; older sessions
+        # are imported only if no completion marker exists.
+        if state is None or (now < end + timedelta(hours=24) and needs_refresh(state, now, timedelta(hours=2))):
+            counts["session"] += int(queue_unless_failed(db, "session", f"session:{session.id}", {"session_id": session.id}))
+    return counts
+
+
+def main():
+    logging.basicConfig(level=logging.INFO)
+    while True:
+        try:
+            with db_session() as db:
+                counts = schedule_once(db)
+            if any(counts.values()):
+                logger.info(json.dumps({"event": "scheduler.queued", **counts}))
+        except Exception:
+            logger.exception("PostgreSQL scheduler cycle failed")
+        time.sleep(get_settings().scheduler_poll_seconds)
+
+
+if __name__ == "__main__":
+    main()

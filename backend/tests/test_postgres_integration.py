@@ -204,3 +204,31 @@ def test_season_worker_publishes_data_and_completes_job():
             for model in (Session, Event, Driver, Constructor, Standing):
                 db.execute(delete(model).where(model.season == year))
             db.execute(delete(Season).where(Season.year == year))
+
+
+def test_scheduler_waits_for_session_and_deduplicates_jobs():
+    from datetime import datetime, timezone
+    from sqlalchemy.orm import Session as DBSession
+    from app.database import Event, Season, Session, engine
+    from app.postgres_scheduler import schedule_once
+
+    now = datetime(2197, 4, 1, 12, tzinfo=timezone.utc)
+    init_database()
+    with DBSession(engine()) as db:
+        try:
+            db.add(Season(year=2197, payload={}))
+            db.flush()
+            db.add(Event(id="2197-1", season=2197, round_number=1, name="Test", payload={}))
+            db.flush()
+            db.add_all([
+                Session(id="2197-1-R", event_id="2197-1", season=2197, round_number=1, code="R", starts_at=now - timedelta(hours=5), payload={}),
+                Session(id="2197-1-Q", event_id="2197-1", season=2197, round_number=1, code="Q", starts_at=now + timedelta(hours=1), payload={}),
+            ])
+            db.flush()
+            schedule_once(db, now)
+            schedule_once(db, now)
+            assert db.query(IngestionJob).filter_by(key="session:2197-1-R").count() == 1
+            assert db.query(IngestionJob).filter_by(key="session:2197-1-Q").count() == 0
+            assert db.query(IngestionJob).filter_by(key="season:2197").count() == 1
+        finally:
+            db.rollback()

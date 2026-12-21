@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     app_name: str = "Race Data API"
     database_url: str = "postgresql+psycopg://race:race-local@localhost:5432/race_data"
+    postgres_read_preview: bool = False
     s3_bucket: str = "race-data-local"
     s3_region: str = "ap-south-1"
     s3_endpoint_url: str | None = None

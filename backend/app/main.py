@@ -1067,3 +1067,13 @@ def update_circuit(slug: str, payload: dict = Body(...), db: Database = Depends(
     if not result.matched_count:
         raise HTTPException(404, "Circuit not found")
     return {"data": public_document(db.circuits.find_one({"_id": slug}))}
+
+
+if settings.postgres_read_preview:
+    # Preview only: all other routes, authentication, and workers still need
+    # MongoDB. Enable only with matching data loaded into both databases.
+    from .postgres_read import router as postgres_read_router
+
+    preview_paths = {route.path for route in postgres_read_router.routes}
+    app.router.routes[:] = [route for route in app.router.routes if getattr(route, "path", None) not in preview_paths]
+    app.include_router(postgres_read_router)

@@ -11,6 +11,11 @@ For a new, empty PostgreSQL database, initialize the versioned schema with
 `create_all` databases have no revision history; do not stamp or upgrade one
 until its actual schema has been compared and a migration path prepared.
 
+For local development only, `POSTGRES_READ_PREVIEW=true` switches the seasons,
+calendar, event and standings read endpoints to PostgreSQL. The rest of the
+application still requires MongoDB, and missing data is not yet queued for
+import by these preview endpoints. Do not enable this mode in production.
+
 ```powershell
 cd backend
 $env:MONGO_SOURCE_URL = 'mongodb+srv://readonly:...'

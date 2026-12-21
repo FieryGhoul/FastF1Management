@@ -68,3 +68,32 @@ def test_migration_retries_preserve_session_records():
                 migrate_sessions(db, source, None, None, "missing")
         finally:
             db.rollback()
+
+
+def test_postgres_read_routes_use_imported_records():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import Session as DBSession
+    from app.database import engine
+    from app.postgres_read import get_postgres, router
+
+    init_database()
+    source = mongomock.MongoClient().race_data
+    source.seasons.insert_one({"_id": 2001, "year": 2001})
+    source.events.insert_one({"_id": "2001-99", "id": "2001-99", "season": 2001, "round": 99, "name": "Test Grand Prix", "sessions": []})
+    source.standings.insert_one({"_id": "2001:latest:drivers", "season": 2001, "round": None, "kind": "drivers", "data": [{"position": 1}]})
+    with DBSession(engine()) as db:
+        try:
+            migrate_reference(db, source)
+            app = FastAPI()
+            app.include_router(router)
+            app.dependency_overrides[get_postgres] = lambda: db
+            with TestClient(app) as client:
+                assert 2001 in client.get("/api/v1/seasons").json()["synced"]
+                assert client.get("/api/v1/calendar/2001").json()["data"][0]["name"] == "Test Grand Prix"
+                assert client.get("/api/v1/events/2001/99").json()["data"]["id"] == "2001-99"
+                assert client.get("/api/v1/events/2001/98").status_code == 404
+                assert client.get("/api/v1/standings/2001/drivers").json()["data"] == [{"position": 1}]
+                assert client.get("/api/v1/standings/2001/drivers?round=1").json()["availability"] == "awaiting_data"
+        finally:
+            db.rollback()

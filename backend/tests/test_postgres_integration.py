@@ -37,6 +37,7 @@ def test_job_claim_and_expired_lease_recovery():
 
 
 def test_migration_retries_preserve_session_records():
+    from app.verify_migration import verify_weekend
     init_database()
     source = mongomock.MongoClient().race_data
     source.seasons.insert_one({"_id": 2098, "year": 2098})
@@ -72,6 +73,15 @@ def test_migration_retries_preserve_session_records():
             assert db.get(Event, "2098-1").starts_at.year == 2098
             with pytest.raises(ValueError, match="Telemetry coverage is incomplete"):
                 migrate_sessions(db, source, object(), "2098-1-R")
+            report = verify_weekend(db, source, None, "2098-1")
+            assert report["matched"] is False
+            assert any(item["dataset"] == "telemetry" for item in report["mismatches"])
+            source.dataset_status.update_one({"subject": "2098-1-R", "dataset": "telemetry"}, {"$set": {"availability": "awaiting_data"}})
+            assert verify_weekend(db, source, None, "2098-1")["matched"] is True
+            record = db.query(SessionRecord).filter_by(session_id="2098-1-R").first()
+            record.payload = {**record.payload, "Message": "tampered"}
+            db.flush()
+            assert verify_weekend(db, source, None, "2098-1")["matched"] is False
             with pytest.raises(ValueError, match="matched no sessions"):
                 migrate_sessions(db, source, None, None, "missing")
         finally:

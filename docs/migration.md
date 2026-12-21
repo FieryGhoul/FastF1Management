@@ -34,6 +34,7 @@ $env:MONGO_SOURCE_URL = 'mongodb+srv://readonly:...'
 $env:DATABASE_URL = 'postgresql+psycopg://...'
 python -m app.migrate_mongo --dry-run
 python -m app.migrate_mongo --pilot-event 2025-1
+python -m app.verify_migration --event 2025-1
 python -m app.migrate_mongo
 ```
 
@@ -52,3 +53,11 @@ public API responses for the selected weekend, and telemetry chart data. Keep
 the old deployment intact and do not change DNS until the new service passes
 these checks. Rollback means routing traffic back to the old deployment; no
 Mongo data is modified by this command.
+
+The verification command is read-only and exits nonzero on mismatches. It
+compares event and session payloads, session record identities and values,
+artifact payloads, status timestamps/checksums, and telemetry object contents
+and counts. Run it against a quiescent or consistent source snapshot; changes
+while it runs can produce misleading comparisons. This check does not verify
+all operational collections, reference data, UI behavior, or upstream source
+completeness and cannot by itself approve cutover.

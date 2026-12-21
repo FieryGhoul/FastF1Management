@@ -80,7 +80,10 @@ def test_postgres_read_routes_use_imported_records():
     init_database()
     source = mongomock.MongoClient().race_data
     source.seasons.insert_one({"_id": 2001, "year": 2001})
-    source.events.insert_one({"_id": "2001-99", "id": "2001-99", "season": 2001, "round": 99, "name": "Test Grand Prix", "sessions": []})
+    source.circuits.insert_one({"_id": "preview-track", "slug": "preview-track", "name": "Preview Track", "map_data": {"points": [{"X": 1, "Y": 2}]}})
+    source.events.insert_one({"_id": "2001-99", "id": "2001-99", "season": 2001, "round": 99, "name": "Test Grand Prix", "circuit_slug": "preview-track", "sessions": []})
+    source.drivers.insert_one({"_id": "2001:preview", "season": 2001, "driverId": "preview", "driverCode": "TST"})
+    source.constructors.insert_one({"_id": "2001:team", "season": 2001, "constructorId": "team", "constructorName": "Test Team"})
     source.standings.insert_one({"_id": "2001:latest:drivers", "season": 2001, "round": None, "kind": "drivers", "data": [{"position": 1}]})
     with DBSession(engine()) as db:
         try:
@@ -95,5 +98,11 @@ def test_postgres_read_routes_use_imported_records():
                 assert client.get("/api/v1/events/2001/98").status_code == 404
                 assert client.get("/api/v1/standings/2001/drivers").json()["data"] == [{"position": 1}]
                 assert client.get("/api/v1/standings/2001/drivers?round=1").json()["availability"] == "awaiting_data"
+                assert client.get("/api/v1/drivers?season=2001").json()["data"][0]["driverRole"] == "race"
+                assert client.get("/api/v1/drivers/preview?season=2001").json()["data"]["driverCode"] == "TST"
+                assert client.get("/api/v1/constructors/team?season=2001").json()["data"]["constructorName"] == "Test Team"
+                assert "map_data" not in client.get("/api/v1/circuits").json()["data"][0]
+                assert client.get("/api/v1/circuits/preview-track").json()["data"]["event_count"] == 1
+                assert client.get("/api/v1/circuits/preview-track/map").json()["data"]["points"][0]["X"] == 1
         finally:
             db.rollback()

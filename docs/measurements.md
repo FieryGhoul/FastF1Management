@@ -50,6 +50,14 @@ the stored partial bundle through the updated validator rejected laps, strategy,
 weather and race-control, without making another upstream request. A successful
 full reimport has not yet been observed.
 
+Two separate diagnostic requests from the local container on the same date
+queried Bahrain race session information. The FastF1 primary timing source
+returned HTTP 401 and its configured mirror returned HTTP 404. This explains
+the missing session information in this environment, but does not establish
+why access was denied or whether another environment will behave the same way.
+Later worker attempts record observed HTTP error status counts, without URLs,
+to assist diagnosis. Counts may include object-store calls as well as FastF1.
+
 The PostgreSQL preview reads the current driver portrait index from PostgreSQL;
 the scheduler queues a refresh roughly every six hours and the worker fetches
 it outside page requests. A failed refresh retains the previous index. The

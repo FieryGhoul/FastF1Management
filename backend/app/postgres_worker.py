@@ -123,7 +123,10 @@ def _process_next_locked(adapter, min_interval_seconds):
             if job and job.status == "running" and job.attempts == attempt:
                 job.status = "queued" if attempt < 3 else "failed"
                 job.scheduled_for = utcnow() + timedelta(minutes=2 ** attempt)
-                job.error, job.lease_until, job.updated_at = str(exc), None, utcnow()
+                statuses = metrics.get("http_error_statuses", {})
+                observed = ", ".join(f"{code}: {count}" for code, count in sorted(statuses.items()))
+                detail = f" Observed HTTP error responses during this attempt ({observed})." if observed else ""
+                job.error, job.lease_until, job.updated_at = str(exc) + detail, None, utcnow()
         logger.exception("PostgreSQL ingestion failed for job %s", job_id)
     finally:
         observer.__exit__(None, None, None)

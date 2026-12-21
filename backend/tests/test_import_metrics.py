@@ -11,7 +11,7 @@ from app.import_metrics import observe_import
 def test_counts_network_adapter_calls_and_restores_hooks():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(429 if self.path == "/limited" else 200)
+            self.send_response({"/limited": 429, "/unauthorized": 401, "/missing": 404}.get(self.path, 200))
             self.end_headers()
             self.wfile.write(b"ok")
 
@@ -29,9 +29,12 @@ def test_counts_network_adapter_calls_and_restores_hooks():
                 session.get(base + "/cached")
                 assert session.get(base + "/cached").from_cache
                 requests.get(base + "/limited")
-        assert metrics["requests_adapter_calls"] == 2
+                requests.get(base + "/unauthorized")
+                requests.get(base + "/missing")
+        assert metrics["requests_adapter_calls"] == 4
         assert metrics["http_429"] == 1
-        assert metrics["http_4xx"] == 1
+        assert metrics["http_4xx"] == 3
+        assert metrics["http_error_statuses"] == {"401": 1, "404": 1, "429": 1}
         assert metrics["duration_seconds"] >= 0
         assert HTTPAdapter.send is original
     finally:

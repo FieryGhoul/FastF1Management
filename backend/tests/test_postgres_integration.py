@@ -289,14 +289,26 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
             assert db.query(SessionRecord).filter_by(session_id=session_id, kind="lap").one().payload["Driver"] == "TST"
         class FailedAdapter(Adapter):
             def session_bundle(self, session_id):
+                import requests
+                requests.get("https://example.invalid/session", timeout=1)
                 result = super().session_bundle(session_id)
                 result["laps"] = {"availability": "unavailable", "source": "test", "data": []}
                 return result
         with db_session() as db:
             queue_job(db, "session", f"session:{session_id}", {"session_id": session_id}, priority=100000)
-        assert process_next(FailedAdapter()) is True
+        import requests
+        def unauthorized(*args, **kwargs):
+            response = requests.Response()
+            response.status_code = 401
+            response._content = b""
+            return response
+        with monkeypatch.context() as patcher:
+            patcher.setattr(requests.adapters.HTTPAdapter, "send", unauthorized)
+            assert process_next(FailedAdapter()) is True
         with db_session() as db:
             retry = db.query(IngestionJob).filter_by(key=f"session:{session_id}", status="queued").one()
+            assert "401: 1" in retry.error
+            assert db.query(JobAttempt).filter_by(job_id=retry.id).one().metrics["http_error_statuses"] == {"401": 1}
             assert db.query(SessionRecord).filter_by(session_id=session_id, kind="lap").count() == 1
             assert db.query(DatasetStatus).filter_by(subject=session_id, dataset="laps").one().availability == "available"
             retry.scheduled_for = utcnow()

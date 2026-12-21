@@ -9,13 +9,16 @@ from requests.adapters import HTTPAdapter
 
 @contextmanager
 def observe_import():
-    counts = {"requests_adapter_calls": 0, "urllib_urlopen_calls": 0, "http_4xx": 0, "http_429": 0, "http_5xx": 0, "http_exceptions": 0}
+    counts = {"requests_adapter_calls": 0, "urllib_urlopen_calls": 0, "http_4xx": 0, "http_429": 0, "http_5xx": 0, "http_exceptions": 0, "http_error_statuses": {}}
     lock = Lock()
     original_send, original_urlopen = HTTPAdapter.send, request.urlopen
     started = monotonic()
 
     def record_status(status):
         with lock:
+            if status and 400 <= status < 600:
+                key = str(status)
+                counts["http_error_statuses"][key] = counts["http_error_statuses"].get(key, 0) + 1
             if status and 400 <= status < 500:
                 counts["http_4xx"] += 1
             if status == 429:

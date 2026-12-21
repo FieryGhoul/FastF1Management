@@ -14,16 +14,16 @@ until its actual schema has been compared and a migration path prepared.
 For local development only, `POSTGRES_READ_PREVIEW=true` switches the seasons,
 calendar, event, live state, standings, driver, team, circuit, session availability, driver roster, session artifact and telemetry read endpoints to PostgreSQL/S3. The rest of the
 application still requires MongoDB. Missing season data is queued in PostgreSQL;
-the experimental season/session/telemetry worker can be started with
+the experimental season/session/track/telemetry worker can be started with
 `python -m app.postgres_worker`; run `python -m app.postgres_scheduler` in a
 separate process to enqueue current-season refreshes. The scheduler does not
-yet handle historical backfill, track maps, or automatic telemetry backfill. Do not enable this
+yet handle historical backfill or automatic telemetry backfill. Do not enable this
 mode in production.
 
 The experimental `uvicorn app.postgres_main:app` entry point uses PostgreSQL
 without connecting to MongoDB and includes PostgreSQL admin authentication and
 supported job operations. It is not production ready: historical backfill,
-circuit imports, and full archive reporting remain incomplete. After
+independent circuit sync, and full archive reporting remain incomplete. After
 running Alembic, a local test administrator can be initialized using
 `ADMIN_USERNAME` and an `ADMIN_PASSWORD` of at least 12 characters, then
 `python -m app.create_postgres_admin`. Never place those values in Git.

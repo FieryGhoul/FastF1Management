@@ -8,7 +8,7 @@ from datetime import timedelta
 from .config import get_settings
 from .database import IngestionJob, claim_job, db_session, recover_stale_jobs, utcnow
 from .fastf1_adapter import FastF1Adapter
-from .postgres_ingestion import fetch_season, persist_season, persist_session, publish_telemetry, stage_telemetry
+from .postgres_ingestion import fetch_season, persist_season, persist_session, persist_track, publish_telemetry, stage_telemetry
 
 logger = logging.getLogger("postgres-worker")
 LEASE = timedelta(minutes=15)
@@ -29,8 +29,8 @@ def heartbeat(job_id, attempt, stop):
 
 def process_next(adapter):
     with db_session() as db:
-        recover_stale_jobs(db, kinds=("season", "session", "telemetry"))
-        job = claim_job(db, lease=LEASE, kinds=("season", "session", "telemetry"))
+        recover_stale_jobs(db, kinds=("season", "session", "telemetry", "track"))
+        job = claim_job(db, lease=LEASE, kinds=("season", "session", "telemetry", "track"))
         if job is None:
             return False
         job_id, attempt, kind, payload = job.id, job.attempts, job.kind, dict(job.payload)
@@ -42,6 +42,8 @@ def process_next(adapter):
             bundle = fetch_season(adapter, int(payload["season"]))
         elif kind == "session":
             bundle = adapter.session_bundle(payload["session_id"])
+        elif kind == "track":
+            bundle = adapter.session_artifact(payload["session_id"], "track", {})
         else:
             bundle = stage_telemetry(adapter, payload["session_id"])
         with db_session() as db:
@@ -52,6 +54,8 @@ def process_next(adapter):
                 result = persist_season(db, int(payload["season"]), bundle)
             elif kind == "session":
                 result = persist_session(db, payload["session_id"], bundle)
+            elif kind == "track":
+                result = persist_track(db, payload["session_id"], bundle)
             else:
                 result = publish_telemetry(db, payload["session_id"], bundle)
             job.status, job.progress, job.error, job.lease_until, job.updated_at = "completed", 100, None, None, utcnow()

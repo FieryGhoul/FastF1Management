@@ -9,8 +9,10 @@ from bson import json_util
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
+from .circuit_matching import circuit_match_score, country_variants
 from .contracts import artifact_key, driver_role, is_reserve_driver, stores_persistent_telemetry
-from .database import Artifact, Constructor, DatasetStatus, Driver, Event, Season, Session, SessionRecord, Standing, db_session, utcnow
+from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, Season, Session, SessionRecord, Standing, db_session, utcnow
+from .fastf1_adapter import slugify
 from .object_store import ObjectStore
 from .serialization import TELEMETRY_POINTS_ENCODING, TELEMETRY_SCHEMA_VERSION, clean, compact_car_points, compact_distance_points, compress_telemetry_points
 
@@ -30,7 +32,7 @@ def parse_time(value):
 
 def fetch_season(adapter, year):
     """Fetch upstream data outside the database transaction."""
-    return {"events": adapter.schedule(year), "drivers": adapter.drivers(year), "constructors": adapter.constructors(year), "drivers_standings": adapter.standings(year, "drivers"), "constructors_standings": adapter.standings(year, "constructors")}
+    return {"events": adapter.schedule(year), "drivers": adapter.drivers(year), "constructors": adapter.constructors(year), "circuits": adapter.circuits(year), "drivers_standings": adapter.standings(year, "drivers"), "constructors_standings": adapter.standings(year, "constructors")}
 
 
 def persist_season(db, year, bundle):
@@ -38,11 +40,25 @@ def persist_season(db, year, bundle):
     now = utcnow()
     events = bundle["events"]
     upsert(db, Season, {"year": year, "payload": {"year": year, "event_count": len(events), "source": "FastF1", "last_synced_at": now.isoformat()}}, key="year")
+    for raw in bundle["circuits"]:
+        external_id = str(raw.get("circuitId") or slugify(raw.get("circuitName", "circuit")))
+        circuit_id = slugify(external_id)
+        existing = db.get(Circuit, circuit_id)
+        payload = dict(existing.payload) if existing else {}
+        payload.update({"slug": circuit_id, "external_id": external_id, "name": raw.get("circuitName") or external_id, "country": raw.get("country") or "Unknown", "locality": raw.get("locality"), "latitude": raw.get("lat"), "longitude": raw.get("long"), "source_url": raw.get("circuitUrl") or payload.get("source_url")})
+        upsert(db, Circuit, {"id": circuit_id, "external_id": external_id, "name": payload["name"], "country": payload["country"], "payload": clean(payload)})
+    circuits = list(db.scalars(select(Circuit)))
     for event in events:
         event_id = str(event["id"])
-        upsert(db, Event, {"id": event_id, "season": year, "round_number": int(event["round"]), "name": str(event["name"]), "starts_at": parse_time(event.get("event_date")), "payload": clean(event)})
+        candidates = [c for c in circuits if c.country in country_variants(event.get("country"))]
+        target = f"{event.get('location', '')} {event.get('name', '')}"
+        ranked = sorted(((circuit_match_score(c.payload, target), c) for c in candidates), key=lambda pair: pair[0], reverse=True)
+        existing_event = db.get(Event, event_id)
+        circuit_id = ranked[0][1].id if ranked and ranked[0][0] >= 55 else existing_event.circuit_id if existing_event else None
+        event_payload = {**event, "circuit_slug": circuit_id}
+        upsert(db, Event, {"id": event_id, "season": year, "round_number": int(event["round"]), "circuit_id": circuit_id, "name": str(event["name"]), "starts_at": parse_time(event.get("event_date")), "payload": clean(event_payload)})
         for item in event.get("sessions", []):
-            session_payload = {**item, "event_id": event_id, "season": year, "round": int(event["round"]), "event_name": event["name"], "country": event.get("country"), "location": event.get("location")}
+            session_payload = {**item, "event_id": event_id, "season": year, "round": int(event["round"]), "event_name": event["name"], "country": event.get("country"), "location": event.get("location"), "circuit_slug": circuit_id}
             upsert(db, Session, {"id": str(item["id"]), "event_id": event_id, "season": year, "round_number": int(event["round"]), "code": str(item["code"]), "starts_at": parse_time(item.get("starts_at")), "payload": clean(session_payload)})
     for source, model, field, column in (("drivers", Driver, "driverId", "driver_id"), ("constructors", Constructor, "constructorId", "constructor_id")):
         for raw in bundle[source]:
@@ -54,7 +70,7 @@ def persist_season(db, year, bundle):
     for kind in ("drivers", "constructors"):
         data = clean(bundle[f"{kind}_standings"])
         upsert(db, Standing, {"id": f"{year}:latest:{kind}", "season": year, "round_number": None, "kind": kind, "payload": {"season": year, "round": None, "kind": kind, "data": data, "synced_at": now.isoformat()}})
-    for dataset in ("calendar", "drivers", "constructors", "drivers_standings", "constructors_standings"):
+    for dataset in ("calendar", "drivers", "constructors", "circuits", "drivers_standings", "constructors_standings"):
         upsert(db, DatasetStatus, {"id": f"{year}:{dataset}", "subject": str(year), "dataset": dataset, "availability": "available", "source": "FastF1 Jolpica", "last_synced_at": now})
     return {"events": len(events), "drivers": len(bundle["drivers"]), "constructors": len(bundle["constructors"])}
 
@@ -108,6 +124,23 @@ def persist_session(db, session_id, bundle):
         checksum = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
         upsert(db, DatasetStatus, {"id": f"{session_id}:{kind}", "subject": session_id, "dataset": kind, "availability": envelope["availability"], "source": envelope.get("source") or "FastF1", "unavailable_reason": envelope.get("unavailable_reason"), "checksum": checksum, "last_synced_at": now})
     return counts
+
+
+def persist_track(db, session_id, envelope):
+    session = db.get(Session, session_id)
+    event = db.get(Event, session.event_id) if session else None
+    circuit = db.get(Circuit, event.circuit_id, with_for_update=True) if event and event.circuit_id else None
+    if not circuit:
+        raise ValueError(f"No linked circuit for session {session_id}")
+    envelope = clean(envelope)
+    if envelope.get("availability") != "available" or not envelope.get("data"):
+        raise ValueError("No track outline returned by the source")
+    circuit.payload = {**circuit.payload, "map_data": envelope["data"], "map_reference_session": session_id, "map_source_attribution": envelope.get("source") or "FastF1"}
+    circuit.updated_at = utcnow()
+    ident = artifact_key(session_id, "track", {})
+    upsert(db, Artifact, {"id": ident, "session_id": session_id, "kind": "track", "payload": {"session_id": session_id, "kind": "track", "options": {}, "payload": envelope}})
+    upsert(db, DatasetStatus, {"id": f"{session_id}:track", "subject": session_id, "dataset": "track", "availability": "available", "source": envelope.get("source") or "FastF1", "last_synced_at": utcnow()})
+    return {"circuit": circuit.id}
 
 
 def stage_telemetry(adapter, session_id):

@@ -151,12 +151,14 @@ def test_postgres_read_routes_use_imported_records(monkeypatch):
 
 
 def test_season_worker_publishes_data_and_completes_job(monkeypatch):
-    from app.database import Constructor, Driver, Event, S3Object, Season, Session, Standing
+    from app.database import Circuit, Constructor, Driver, Event, S3Object, Season, Session, Standing
     from app.postgres_worker import process_next
 
     class Adapter:
         def schedule(self, year):
-            return [{"id": f"{year}-1", "round": 1, "name": "Worker Test", "sessions": [{"id": f"{year}-1-R", "code": "R", "starts_at": "2002-01-01T12:00:00Z"}]}]
+            return [{"id": f"{year}-1", "round": 1, "name": "Worker Test Grand Prix", "country": "Testland", "location": "Worker Test", "sessions": [{"id": f"{year}-1-R", "code": "R", "starts_at": "2002-01-01T12:00:00Z"}]}]
+        def circuits(self, year):
+            return [{"circuitId": "worker-test-circuit", "circuitName": "Worker Test Circuit", "country": "Testland", "locality": "Worker Test"}]
         def drivers(self, year):
             return [{"driverId": "worker-test", "driverCode": "TST"}]
         def constructors(self, year):
@@ -167,6 +169,9 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
             return {kind: {"availability": "available", "source": "test", "data": ({"name": "Race"} if kind == "summary" else [{"DriverId": "worker-test", "LapNumber": 1}] if kind == "laps" else [])} for kind in ("summary", "results", "laps", "strategy", "weather", "race-control")}
         def iter_session_telemetry_laps(self, session_id):
             yield {"driver": "TST", "lap": 1, "lap_time": 90000, "car_points": [{"Time": 0, "Speed": 200}], "position_points": [{"Time": 0, "Distance": 0}]}
+        def session_artifact(self, session_id, kind, options):
+            assert kind == "track"
+            return {"availability": "available", "source": "test", "data": {"points": [{"X": 3, "Y": 4}]}}
 
     year = 2199
     key = "integration-test:season-worker"
@@ -182,8 +187,22 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
             assert job.status == "completed" and job.attempts == 1
             assert db.get(Season, year).payload["event_count"] == 1
             assert db.get(Session, f"{year}-1-R").event_id == f"{year}-1"
+            assert db.get(Event, f"{year}-1").circuit_id == "worker-test-circuit"
+            circuit = db.get(Circuit, "worker-test-circuit")
+            circuit.payload = {**circuit.payload, "map_data": {"points": [{"X": 1}]}, "length_km": 4.2}
             assert db.query(DatasetStatus).filter_by(subject=str(year), dataset="calendar").one().availability == "available"
+        with db_session() as db:
+            queue_job(db, "season", key, {"season": year}, priority=100000)
+        assert process_next(Adapter()) is True
+        with db_session() as db:
+            assert db.get(Circuit, "worker-test-circuit").payload["length_km"] == 4.2
+            assert db.get(Circuit, "worker-test-circuit").payload["map_data"]["points"][0]["X"] == 1
         session_id = f"{year}-1-R"
+        with db_session() as db:
+            queue_job(db, "track", f"track:{session_id}", {"session_id": session_id}, priority=100000)
+        assert process_next(Adapter()) is True
+        with db_session() as db:
+            assert db.get(Circuit, "worker-test-circuit").payload["map_data"]["points"][0]["X"] == 3
         for _ in range(2):
             with db_session() as db:
                 queue_job(db, "session", f"session:{session_id}", {"session_id": session_id}, priority=100000)
@@ -238,6 +257,7 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
             db.execute(delete(IngestionJob).where(IngestionJob.key == key))
             db.execute(delete(IngestionJob).where(IngestionJob.key == f"session:{year}-1-R"))
             db.execute(delete(IngestionJob).where(IngestionJob.key == f"telemetry:{year}-1-R"))
+            db.execute(delete(IngestionJob).where(IngestionJob.key == f"track:{year}-1-R"))
             db.execute(delete(DatasetStatus).where(DatasetStatus.subject == str(year)))
             db.execute(delete(DatasetStatus).where(DatasetStatus.subject == f"{year}-1-R"))
             db.execute(delete(SessionRecord).where(SessionRecord.session_id == f"{year}-1-R"))
@@ -246,6 +266,7 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
             for model in (Session, Event, Driver, Constructor, Standing):
                 db.execute(delete(model).where(model.season == year))
             db.execute(delete(Season).where(Season.year == year))
+            db.execute(delete(Circuit).where(Circuit.id == "worker-test-circuit"))
 
 
 def test_scheduler_waits_for_session_and_deduplicates_jobs():

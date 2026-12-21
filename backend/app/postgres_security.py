@@ -106,7 +106,7 @@ def sync(payload: dict, auth=Depends(require_csrf), db: DBSession = Depends(get_
             raise HTTPException(422, "Season is outside the supported range")
         subject = str(season)
         job_payload = {"season": season}
-    elif kind in {"session", "telemetry"}:
+    elif kind in {"session", "telemetry", "track"}:
         subject = str(payload.get("session_id") or "")
         if not subject or len(subject) > 96:
             raise HTTPException(422, "A session ID is required")

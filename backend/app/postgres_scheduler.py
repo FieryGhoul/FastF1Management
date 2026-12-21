@@ -7,7 +7,7 @@ from datetime import timedelta
 from sqlalchemy import select
 
 from .config import get_settings
-from .database import DatasetStatus, IngestionJob, Session, db_session, queue_job, utcnow
+from .database import Circuit, DatasetStatus, Event, IngestionJob, Session, db_session, queue_job, utcnow
 
 logger = logging.getLogger("postgres-scheduler")
 
@@ -30,9 +30,10 @@ def schedule_once(db, now=None):
     sessions = list(db.scalars(select(Session).where(Session.season == now.year, Session.starts_at.is_not(None))))
     near_event = any(abs((session.starts_at - now).total_seconds()) <= 36 * 3600 for session in sessions)
     calendar = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == str(now.year), DatasetStatus.dataset == "calendar"))
-    counts = {"season": 0, "session": 0}
+    counts = {"season": 0, "session": 0, "track": 0}
     if needs_refresh(calendar, now, timedelta(minutes=5) if near_event else timedelta(hours=6)):
         counts["season"] += int(queue_unless_failed(db, "season", f"season:{now.year}", {"season": now.year}))
+    track_events = set()
     for session in sessions:
         end = session.starts_at + timedelta(hours=4 if session.code == "R" else 2)
         if now < end + timedelta(minutes=30):
@@ -42,6 +43,12 @@ def schedule_once(db, now=None):
         # are imported only if no completion marker exists.
         if state is None or (now < end + timedelta(hours=24) and needs_refresh(state, now, timedelta(hours=2))):
             counts["session"] += int(queue_unless_failed(db, "session", f"session:{session.id}", {"session_id": session.id}))
+        if session.season >= 2018 and session.code in {"R", "Q", "S"} and session.event_id not in track_events:
+            event = db.get(Event, session.event_id)
+            circuit = db.get(Circuit, event.circuit_id) if event and event.circuit_id else None
+            if circuit and not circuit.payload.get("map_data"):
+                counts["track"] += int(queue_unless_failed(db, "track", f"track:{session.id}", {"session_id": session.id}))
+                track_events.add(session.event_id)
     return counts
 
 

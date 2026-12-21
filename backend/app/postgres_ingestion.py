@@ -39,6 +39,15 @@ def persist_season(db, year, bundle):
     """Publish the entire fetched season and its status atomically."""
     now = utcnow()
     events = bundle["events"]
+    if not events:
+        raise ValueError("Refusing to publish an empty season schedule")
+    for name, model in (("drivers", Driver), ("constructors", Constructor)):
+        if not bundle[name] and db.scalar(select(model.id).where(model.season == year).limit(1)):
+            raise ValueError(f"Refusing to mark an empty {name} roster as refreshed")
+    for kind in ("drivers", "constructors"):
+        previous = db.get(Standing, f"{year}:latest:{kind}")
+        if previous and previous.payload.get("data") and not bundle[f"{kind}_standings"]:
+            raise ValueError(f"Refusing to replace existing {kind} standings with empty data")
     upsert(db, Season, {"year": year, "payload": {"year": year, "event_count": len(events), "source": "FastF1", "last_synced_at": now.isoformat()}}, key="year")
     for raw in bundle["circuits"]:
         external_id = str(raw.get("circuitId") or slugify(raw.get("circuitName", "circuit")))
@@ -97,6 +106,10 @@ def persist_session(db, session_id, bundle):
         data = envelope.get("data")
         if kind in kinds and envelope["availability"] == "available" and not isinstance(data, list):
             raise ValueError(f"Expected list for {kind}")
+        if kind in kinds and envelope["availability"] == "available" and not data:
+            existing = db.scalar(select(SessionRecord.id).where(SessionRecord.session_id == session_id, SessionRecord.kind == kinds[kind]).limit(1))
+            if existing:
+                raise ValueError(f"Refusing to replace existing {kind} with empty data")
         if isinstance(data, list):
             for row in data:
                 driver_id = row.get("DriverId") or row.get("driverId")

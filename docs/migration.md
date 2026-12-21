@@ -28,6 +28,12 @@ other applications or workers using another database. It is not evidence of
 compliance with an upstream rate limit; measure actual upstream calls and
 respect the providers' published limits before production use. The previously
 created local preview backlog remains paused and is not automatically removed.
+On-demand page reads return the latest failed job instead of repeatedly creating
+new work after its retries are exhausted; an administrator can retry it.
+Season imports reject empty schedules and preserve existing standings and
+rosters when their refresh is empty. Session imports reject an empty dataset
+if records for that dataset already exist. These checks reduce accidental data
+loss but cannot detect every plausible partial upstream response.
 
 The experimental `uvicorn app.postgres_main:app` entry point uses PostgreSQL
 without connecting to MongoDB and includes PostgreSQL admin authentication and

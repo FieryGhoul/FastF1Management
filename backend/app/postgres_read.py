@@ -33,9 +33,17 @@ def valid_season(year: int) -> None:
         raise HTTPException(422, "Season is outside the supported range")
 
 
+def queue_on_demand(db, kind, key, payload, *, priority):
+    """Keep exhausted jobs visible instead of recreating them on every GET."""
+    latest = db.scalar(select(IngestionJob).where(IngestionJob.key == key).order_by(IngestionJob.created_at.desc(), IngestionJob.id.desc()).limit(1))
+    if latest and latest.status == "failed":
+        return latest
+    return queue_job(db, kind, key, payload, priority=priority)
+
+
 def missing_season_job(db, season: int, missing: bool):
     if missing and season <= datetime.now(timezone.utc).year:
-        return queue_job(db, "season", f"season:{season}", {"season": season}, priority=100)
+        return queue_on_demand(db, "season", f"season:{season}", {"season": season}, priority=100)
     return None
 
 
@@ -246,7 +254,7 @@ def telemetry(session_id: str, drivers: str = "", laps: str = Query("fastest", m
         if state is None and session.code == "R":
             lap_state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == "laps"))
             kind = "telemetry" if lap_state and lap_state.availability == "available" else "session"
-            job = queue_job(db, kind, f"{kind}:{session_id}", {"session_id": session_id}, priority=200)
+            job = queue_on_demand(db, kind, f"{kind}:{session_id}", {"session_id": session_id}, priority=200)
         return {"availability": state.availability if state else "awaiting_data", "unavailable_reason": state.unavailable_reason if state else "Telemetry ingestion is not complete for this session.", "data": None, "source": state.source if state else "PostgreSQL", "updated_at": state.last_synced_at if state else None, "job_id": job.id if job else None, "status": job.status if job else None}
     rows = list(db.scalars(select(Artifact).where(Artifact.session_id == session_id, Artifact.kind == "telemetry-lap", Artifact.object_id.is_not(None))))
     def lap_time(row):
@@ -318,7 +326,7 @@ def session_artifact(session_id: str, kind: Literal["summary", "results", "laps"
             return {"availability": "available", "unavailable_reason": None, "data": [record.payload for record in records], "source": "PostgreSQL", "updated_at": status.last_synced_at if status else None}
     pending = None
     if session.starts_at and now >= session.starts_at + timedelta(hours=4 if session.code == "R" else 2, minutes=90):
-        pending = queue_job(db, "session", f"session:{session_id}", {"session_id": session_id}, priority=100)
+        pending = queue_on_demand(db, "session", f"session:{session_id}", {"session_id": session_id}, priority=100)
     if kind == "summary":
         return {"availability": "available", "unavailable_reason": None, "data": {"name": session.payload.get("name"), "date": session.payload.get("starts_at"), "event": session.payload.get("event_name"), "country": session.payload.get("country"), "location": session.payload.get("location"), "total_laps": None, "drivers": []}, "source": "PostgreSQL calendar", "updated_at": session.payload.get("synced_at")}
     if kind == "track":

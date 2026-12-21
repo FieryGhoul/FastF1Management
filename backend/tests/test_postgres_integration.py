@@ -361,6 +361,59 @@ def test_scheduler_waits_for_session_and_deduplicates_jobs():
             db.rollback()
 
 
+def test_empty_refresh_does_not_replace_previous_season_or_results():
+    from sqlalchemy.orm import Session as DBSession
+    from app.database import engine
+    from app.postgres_ingestion import persist_season, persist_session
+
+    year, session_id = 2196, "2196-1-R"
+    bundle = {
+        "events": [{"id": "2196-1", "round": 1, "name": "Test", "sessions": [{"id": session_id, "code": "R"}]}],
+        "drivers": [{"driverId": "test"}], "constructors": [{"constructorId": "test"}], "circuits": [],
+        "drivers_standings": [{"position": 1}], "constructors_standings": [{"position": 1}],
+    }
+    datasets = {kind: {"availability": "available", "source": "test", "data": ({"name": "Race"} if kind == "summary" else [{"Position": 1}] if kind == "results" else [])} for kind in ("summary", "results", "laps", "strategy", "weather", "race-control")}
+    init_database()
+    with DBSession(engine()) as db:
+        try:
+            persist_season(db, year, bundle)
+            persist_session(db, session_id, datasets)
+            db.flush()
+            for invalid in ({**bundle, "events": []}, {**bundle, "drivers": []}, {**bundle, "drivers_standings": []}):
+                with pytest.raises(ValueError):
+                    with db.begin_nested():
+                        persist_season(db, year, invalid)
+            empty_results = {**datasets, "results": {**datasets["results"], "data": []}}
+            with pytest.raises(ValueError, match="existing results"):
+                with db.begin_nested():
+                    persist_session(db, session_id, empty_results)
+            assert db.query(SessionRecord).filter_by(session_id=session_id, kind="result").count() == 1
+            assert db.get(Standing, f"{year}:latest:drivers").payload["data"] == [{"position": 1}]
+        finally:
+            db.rollback()
+
+
+def test_on_demand_reads_do_not_recreate_exhausted_jobs():
+    from sqlalchemy.orm import Session as DBSession
+    from app.database import engine
+    from app.postgres_read import queue_on_demand
+
+    init_database()
+    with DBSession(engine()) as db:
+        try:
+            failed = IngestionJob(kind="session", key="integration-test:exhausted", payload={}, status="failed", attempts=3)
+            db.add(failed)
+            db.flush()
+            for _ in range(3):
+                assert queue_on_demand(db, "session", failed.key, {}, priority=100).id == failed.id
+            assert db.query(IngestionJob).filter_by(key=failed.key).count() == 1
+            failed.status = "queued"
+            db.flush()
+            assert queue_on_demand(db, "session", failed.key, {}, priority=200).priority == 200
+        finally:
+            db.rollback()
+
+
 def test_portraits_import_serves_stored_data_and_preserves_it_on_failure(monkeypatch):
     from fastapi.testclient import TestClient
     from app.database import Artifact

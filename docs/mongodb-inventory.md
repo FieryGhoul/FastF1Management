@@ -23,11 +23,11 @@ reported. Full migration refuses to run while those items remain unresolved.
 | telemetry_laps | Session telemetry/driver roster, retention, archive audit | Private object storage plus PostgreSQL `artifacts` and `s3_objects` |
 | artifacts | Session datasets and generated views, audit | Session artifacts copied to PostgreSQL; artifacts without a session are not yet migrated |
 | dataset_status | Availability, freshness, scheduler and archive views | Known season/event/session subjects copied; other subject forms are not yet migrated |
-| jobs | Public job polling, admin jobs/retry, worker, scheduler, websocket | Not yet migrated; non-empty collection blocks full migration |
-| sync_controls | Archive/backfill coordination, admin archive status | Not yet migrated; non-empty collection blocks full migration |
-| backfill_failures | Historical loaders, admin archive status, audit | Not yet migrated; non-empty collection blocks full migration |
-| admin_users | Admin login and account bootstrap | Not yet migrated; non-empty collection blocks full migration |
-| admin_sessions | Admin login/session/CSRF/logout | Not yet migrated; non-empty collection blocks full migration |
+| jobs | Public job polling, admin jobs/retry, worker, scheduler, websocket | Archived with `--include-operational`; old jobs are not automatically run or shown as new queue entries |
+| sync_controls | Archive/backfill coordination, admin archive status | Archived with `--include-operational`; old backfill is not automatically resumed |
+| backfill_failures | Historical loaders, admin archive status, audit | Archived with `--include-operational`; not yet displayed in the new admin page |
+| admin_users | Admin login and account bootstrap | Archived and compatible administrator accounts copied with `--include-operational`; conflicting target accounts stop migration |
+| admin_sessions | Admin login/session/CSRF/logout | Archived with `--include-operational`; old sessions are not activated on the new deployment |
 
 Query behavior is distributed across `backend/app/main.py`, `ingestion.py`,
 `worker.py`, `scheduler.py`, `security.py`, `backfill.py`,

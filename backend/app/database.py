@@ -165,6 +165,17 @@ class AdminSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class LegacyOperationalRecord(Base, Timestamped):
+    """Index for private source documents retained during migration."""
+    __tablename__ = "legacy_operational_records"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    collection: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    object_id: Mapped[str] = mapped_column(ForeignKey("s3_objects.id"), nullable=False)
+    summary: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    __table_args__ = (UniqueConstraint("collection", "source_key", name="uq_legacy_operational_source"), Index("ix_legacy_operational_collection", "collection"))
+
+
 class IngestionJob(Base, Timestamped):
     __tablename__ = "ingestion_jobs"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))

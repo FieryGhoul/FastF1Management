@@ -7,24 +7,45 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import re
 from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+from argon2 import extract_parameters
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from bson import json_util
 from pymongo import MongoClient
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 
-from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, Season, Session, SessionRecord, Standing, db_session, init_database
+from .database import AdminUser, Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, LegacyOperationalRecord, Season, Session, SessionRecord, Standing, db_session, engine
 from .object_store import ObjectStore
 from .postgres_ingestion import parse_time
 
 
 MAPPED_COLLECTIONS = frozenset({"seasons", "events", "sessions", "drivers", "constructors", "circuits", "standings", "results", "laps", "strategies", "weather_samples", "race_control_messages", "telemetry_laps", "artifacts", "dataset_status"})
 UNMAPPED_OPERATIONAL_COLLECTIONS = frozenset({"jobs", "sync_controls", "backfill_failures", "admin_users", "admin_sessions"})
+
+
+def require_current_schema() -> None:
+    """Refuse to invent unversioned tables or migrate into an outdated schema."""
+    backend = Path(__file__).resolve().parent.parent
+    config = Config(str(backend / "alembic.ini"))
+    config.set_main_option("script_location", str(backend / "migrations"))
+    expected = ScriptDirectory.from_config(config).get_current_head()
+    try:
+        with engine().connect() as connection:
+            actual = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one_or_none()
+    except Exception as exc:
+        raise RuntimeError("PostgreSQL schema is not initialized; run 'python -m alembic upgrade head' first") from exc
+    if actual != expected:
+        raise RuntimeError("PostgreSQL schema revision is not current; run 'python -m alembic upgrade head' first")
 
 
 def inventory(source) -> dict:
@@ -95,6 +116,42 @@ def verify_telemetry_coverage(source, session_id: str) -> None:
         raise ValueError(f"Telemetry coverage is incomplete for {session_id}; refusing to publish available status")
 
 
+def migrate_operational(db, source, store: ObjectStore) -> dict[str, int]:
+    """Archive source operations privately; only compatible admin users activate.
+
+    Source sessions and jobs are preserved but deliberately not activated on
+    the target: an operator must create new sessions and inspect old jobs.
+    """
+    counts = {}
+    for collection in sorted(UNMAPPED_OPERATIONAL_COLLECTIONS):
+        count = 0
+        for document in source[collection].find({}):
+            if collection == "admin_users":
+                username, password_hash = document.get("username"), document.get("password_hash")
+                if not isinstance(username, str) or not username or not isinstance(password_hash, str) or not password_hash.startswith("$argon2"):
+                    raise ValueError("Source contains an incompatible administrator account")
+                try:
+                    extract_parameters(password_hash)
+                except Exception:
+                    raise ValueError("Source contains an invalid administrator password hash") from None
+                existing = db.scalar(select(AdminUser).where(AdminUser.username == username))
+                if existing and (existing.password_hash != password_hash or existing.enabled != bool(document.get("enabled", True))):
+                    raise ValueError("An existing administrator conflicts with a source account")
+                if not existing:
+                    db.add(AdminUser(username=username, password_hash=password_hash, enabled=bool(document.get("enabled", True))))
+                    db.flush()
+            source_key = hashlib.sha256(json_util.dumps(document["_id"], sort_keys=True).encode()).hexdigest()
+            record_id = hashlib.sha256(f"{collection}:{source_key}".encode()).hexdigest()
+            raw = gzip.compress(json_util.dumps(document, sort_keys=True, separators=(",", ":")).encode(), mtime=0)
+            obj = store.put(db, namespace=f"legacy-operations/{collection}", data=raw, content_type="application/gzip")
+            fields = {"jobs": ("kind", "status", "attempts", "priority", "progress"), "sync_controls": ("active", "phase", "start", "end"), "backfill_failures": ("run", "phase", "occurrences"), "admin_users": ("username", "enabled"), "admin_sessions": ()}[collection]
+            summary = {field: clean(document[field]) for field in fields if field in document}
+            upsert(db, LegacyOperationalRecord, {"id": record_id, "collection": collection, "source_key": source_key, "object_id": obj.id, "summary": summary}, ["id"])
+            count += 1
+        counts[collection] = count
+    return counts
+
+
 def migrate_reference(db, source) -> dict[str, int]:
     counts: dict[str, int] = {}
     for doc in source.seasons.find({}):
@@ -163,6 +220,7 @@ def main() -> None:
     pilot.add_argument("--pilot-event", help="Migrate all sessions belonging to one race weekend")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--skip-s3", action="store_true")
+    parser.add_argument("--include-operational", action="store_true", help="Archive legacy operational data and copy compatible administrator accounts")
     args = parser.parse_args()
     uri = os.getenv("MONGO_SOURCE_URL")
     if not uri:
@@ -173,12 +231,16 @@ def main() -> None:
         print(json.dumps(report, indent=2)); return
     if args.skip_s3 and not (args.pilot_session or args.pilot_event):
         raise SystemExit("--skip-s3 is limited to pilot diagnostics; a full migration must copy objects.")
-    if not (args.pilot_session or args.pilot_event) and (report["unmapped_operational"] or report["unknown_nonempty"] or report["artifacts_without_session"] or report["unrecognized_status_subjects"] or report["orphaned_session_statuses"] or report["orphaned_session_documents"]):
+    if args.include_operational and (args.pilot_session or args.pilot_event or args.skip_s3):
+        raise SystemExit("--include-operational is only supported during a full migration with object storage.")
+    if not (args.pilot_session or args.pilot_event) and ((report["unmapped_operational"] and not args.include_operational) or report["unknown_nonempty"] or report["artifacts_without_session"] or report["unrecognized_status_subjects"] or report["orphaned_session_statuses"] or report["orphaned_session_documents"]):
         raise SystemExit("Full migration is blocked: source has unmapped data. Run --dry-run and resolve every reported collection before continuing.")
-    init_database(); store = None if args.skip_s3 else ObjectStore()
+    require_current_schema(); store = None if args.skip_s3 else ObjectStore()
     with db_session() as db:
         result = migrate_reference(db, source)
         result.update(migrate_sessions(db, source, store, args.pilot_session, args.pilot_event))
+        if args.include_operational:
+            result["operational_archived"] = migrate_operational(db, source, store)
     print(json.dumps({"migrated": result, "pilot_session": args.pilot_session, "pilot_event": args.pilot_event}, indent=2, default=str))
 
 

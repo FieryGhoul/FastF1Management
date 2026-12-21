@@ -26,7 +26,7 @@ def test_full_migration_refuses_unmapped_operational_data(monkeypatch):
     client = mongomock.MongoClient()
     client.race_data.admin_users.insert_one({"username": "operator"})
     monkeypatch.setattr(migrate_mongo, "MongoClient", lambda *args, **kwargs: client)
-    monkeypatch.setattr(migrate_mongo, "init_database", lambda: pytest.fail("database must not be modified"))
+    monkeypatch.setattr(migrate_mongo, "require_current_schema", lambda: pytest.fail("database must not be modified"))
     monkeypatch.setenv("MONGO_SOURCE_URL", "mongodb://unused")
     monkeypatch.setattr("sys.argv", ["migrate_mongo"])
     with pytest.raises(SystemExit, match="Full migration is blocked"):
@@ -36,7 +36,7 @@ def test_full_migration_refuses_unmapped_operational_data(monkeypatch):
 def test_full_migration_refuses_skipping_objects(monkeypatch):
     client = mongomock.MongoClient()
     monkeypatch.setattr(migrate_mongo, "MongoClient", lambda *args, **kwargs: client)
-    monkeypatch.setattr(migrate_mongo, "init_database", lambda: pytest.fail("database must not be modified"))
+    monkeypatch.setattr(migrate_mongo, "require_current_schema", lambda: pytest.fail("database must not be modified"))
     monkeypatch.setenv("MONGO_SOURCE_URL", "mongodb://unused")
     monkeypatch.setattr("sys.argv", ["migrate_mongo", "--skip-s3"])
     with pytest.raises(SystemExit, match="limited to pilot"):

@@ -45,10 +45,23 @@ checksum-addressed S3 keys make the operation idempotent.
 
 The dry run also flags non-empty operational and unknown collections, unscoped
 artifacts, and status subjects the importer does not recognize. A full run is
-blocked while any of those are present, because skipping them could lose data;
+blocked while unknown or unhandled data is present, because skipping it could lose data;
 `--skip-s3` is restricted to pilot diagnostics. See the
 [static collection and route inventory](mongodb-inventory.md). The inventory
 has not yet been checked against production credentials or data.
+
+For a full migration containing operational records, `--include-operational`
+archives original BSON documents in private, server-side encrypted S3 objects
+under `<S3_PREFIX>/legacy-operations/` and stores a limited non-secret index in
+PostgreSQL. These archives can contain password hashes and CSRF tokens; restrict
+access to migration and recovery operators and do not expose them through the
+application. Compatible administrator accounts retain their password hashes;
+conflicting existing accounts cause the transaction to fail. Existing sessions
+are deliberately not activated and users must sign in again. Historical jobs,
+backfill checkpoints and failures are retained as archives, not automatically
+executed or displayed in the current admin UI. Their recovery and independent
+verification are required before cutover. S3 uploads made before a database
+transaction fails can remain as unreferenced objects.
 
 When `--skip-s3` is used for local diagnostics, available telemetry is marked
 `awaiting_data` rather than falsely marked available. With S3 enabled, the

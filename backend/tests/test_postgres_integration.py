@@ -5,7 +5,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import delete
 
-from app.database import IngestionJob, claim_job, db_session, init_database, recover_stale_jobs, utcnow
+from app.database import IngestionJob, claim_job, db_session, init_database, queue_job, recover_stale_jobs, utcnow
 from app.migrate_mongo import migrate_reference, migrate_sessions
 from app.database import Artifact, DatasetStatus, SessionRecord, Standing
 import mongomock
@@ -117,6 +117,10 @@ def test_postgres_read_routes_use_imported_records(monkeypatch):
                 assert client.get("/api/v1/events/2020/98").status_code == 404
                 assert client.get("/api/v1/standings/2020/drivers").json()["data"] == [{"position": 1}]
                 assert client.get("/api/v1/standings/2020/drivers?round=1").json()["availability"] == "awaiting_data"
+                queued = client.get("/api/v1/calendar/1999").json()
+                assert queued["status"] == "queued"
+                assert client.get("/api/v1/calendar/1999").json()["job_id"] == queued["job_id"]
+                assert client.get(f"/api/v1/jobs/{queued['job_id']}").json()["status"] == "queued"
                 assert client.get("/api/v1/drivers?season=2020").json()["data"][0]["driverRole"] == "race"
                 assert client.get("/api/v1/drivers/preview?season=2020").json()["data"]["driverCode"] == "TST"
                 assert client.get("/api/v1/constructors/team?season=2020").json()["data"]["constructorName"] == "Test Team"
@@ -136,3 +140,41 @@ def test_postgres_read_routes_use_imported_records(monkeypatch):
                 assert client.get("/api/v1/sessions/2020-99-R/results").json()["data"] == []
         finally:
             db.rollback()
+
+
+def test_season_worker_publishes_data_and_completes_job():
+    from app.database import Constructor, Driver, Event, Season, Session, Standing
+    from app.postgres_worker import process_next
+
+    class Adapter:
+        def schedule(self, year):
+            return [{"id": f"{year}-1", "round": 1, "name": "Worker Test", "sessions": [{"id": f"{year}-1-R", "code": "R", "starts_at": "2002-01-01T12:00:00Z"}]}]
+        def drivers(self, year):
+            return [{"driverId": "worker-test", "driverCode": "TST"}]
+        def constructors(self, year):
+            return [{"constructorId": "worker-test", "constructorName": "Test"}]
+        def standings(self, year, kind):
+            return [{"position": 1}]
+
+    year = 2199
+    key = "integration-test:season-worker"
+    init_database()
+    with db_session() as db:
+        first = queue_job(db, "season", key, {"season": year}, priority=100000)
+        second = queue_job(db, "season", key, {"season": year}, priority=100001)
+        assert first.id == second.id and second.priority == 100001
+    try:
+        assert process_next(Adapter()) is True
+        with db_session() as db:
+            job = db.query(IngestionJob).filter_by(key=key).one()
+            assert job.status == "completed" and job.attempts == 1
+            assert db.get(Season, year).payload["event_count"] == 1
+            assert db.get(Session, f"{year}-1-R").event_id == f"{year}-1"
+            assert db.query(DatasetStatus).filter_by(subject=str(year), dataset="calendar").one().availability == "available"
+    finally:
+        with db_session() as db:
+            db.execute(delete(IngestionJob).where(IngestionJob.key == key))
+            db.execute(delete(DatasetStatus).where(DatasetStatus.subject == str(year)))
+            for model in (Session, Event, Driver, Constructor, Standing):
+                db.execute(delete(model).where(model.season == year))
+            db.execute(delete(Season).where(Season.year == year))

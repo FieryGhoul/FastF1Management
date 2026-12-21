@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session as DBSession
 
 from .contracts import driver_role, is_reserve_driver
 from .contracts import artifact_key
-from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, S3Object, Season, Session, SessionRecord, Standing, db_session
+from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, IngestionJob, S3Object, Season, Session, SessionRecord, Standing, db_session, queue_job
 from .object_store import ObjectStore
 from .serialization import merged_telemetry_points, telemetry_points
 
@@ -33,6 +33,20 @@ def valid_season(year: int) -> None:
         raise HTTPException(422, "Season is outside the supported range")
 
 
+def missing_season_job(db, season: int, missing: bool):
+    if missing and season <= datetime.now(timezone.utc).year:
+        return queue_job(db, "season", f"season:{season}", {"season": season}, priority=100)
+    return None
+
+
+@router.get("/jobs/{job_id}")
+def job_status(job_id: str, db: DBSession = Depends(get_postgres)):
+    job = db.get(IngestionJob, job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    return {"id": job.id, "kind": job.kind, "status": job.status, "progress": job.progress, "error": job.error, "updated_at": job.updated_at}
+
+
 @router.get("/seasons")
 def seasons(db: DBSession = Depends(get_postgres)):
     current = datetime.now(timezone.utc).year
@@ -44,12 +58,13 @@ def seasons(db: DBSession = Depends(get_postgres)):
 def calendar(season: int, db: DBSession = Depends(get_postgres)):
     valid_season(season)
     rows = list(db.scalars(select(Event).where(Event.season == season).order_by(Event.round_number)))
+    job = missing_season_job(db, season, not rows)
     state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == str(season), DatasetStatus.dataset == "calendar"))
     return {"data": [row.payload for row in rows], "season": season,
             "availability": "available" if rows else "awaiting_data",
             "unavailable_reason": None if rows else "This season has not been imported yet.",
             "source": "PostgreSQL", "updated_at": state.last_synced_at if state else None,
-            "job_id": None, "status": None}
+            "job_id": job.id if job else None, "status": job.status if job else None}
 
 
 @router.get("/events/{season}/{round_number}")
@@ -69,10 +84,11 @@ def standings(season: int, kind: Literal["drivers", "constructors"], round_numbe
     else:
         statement = statement.where(Standing.round_number.is_(None))
     row = db.scalar(statement.order_by(Standing.updated_at.desc()).limit(1))
+    job = missing_season_job(db, season, row is None and round_number is None)
     return {"data": row.payload.get("data", []) if row else [], "source": "PostgreSQL", "season": season,
             "round": round_number, "availability": "available" if row else "awaiting_data",
             "unavailable_reason": None if row else "Standings have not been imported yet.",
-            "updated_at": row.payload.get("synced_at") if row else None, "job_id": None, "status": None}
+            "updated_at": row.payload.get("synced_at") if row else None, "job_id": job.id if job else None, "status": job.status if job else None}
 
 
 def driver_document(row: Driver) -> dict:
@@ -86,8 +102,9 @@ def driver_document(row: Driver) -> dict:
 def drivers(season: int = Query(default_factory=lambda: datetime.now(timezone.utc).year), db: DBSession = Depends(get_postgres)):
     valid_season(season)
     rows = [driver_document(row) for row in db.scalars(select(Driver).where(Driver.season == season))]
+    job = missing_season_job(db, season, not rows)
     rows.sort(key=lambda row: (row["isReserve"], str(row.get("driverCode") or row.get("familyName") or "").casefold(), str(row.get("givenName") or "").casefold()))
-    return {"data": rows, "season": season, "source": "PostgreSQL", "availability": "available" if rows else "awaiting_data", "unavailable_reason": None if rows else "Drivers have not been imported yet.", "job_id": None, "status": None}
+    return {"data": rows, "season": season, "source": "PostgreSQL", "availability": "available" if rows else "awaiting_data", "unavailable_reason": None if rows else "Drivers have not been imported yet.", "job_id": job.id if job else None, "status": job.status if job else None}
 
 
 @router.get("/drivers/{driver_id}")
@@ -102,8 +119,9 @@ def driver(driver_id: str, season: int = Query(default_factory=lambda: datetime.
 def constructors(season: int = Query(default_factory=lambda: datetime.now(timezone.utc).year), db: DBSession = Depends(get_postgres)):
     valid_season(season)
     rows = [row.payload for row in db.scalars(select(Constructor).where(Constructor.season == season))]
+    job = missing_season_job(db, season, not rows)
     rows.sort(key=lambda row: str(row.get("constructorName") or "").casefold())
-    return {"data": rows, "season": season, "source": "PostgreSQL", "availability": "available" if rows else "awaiting_data", "unavailable_reason": None if rows else "Teams have not been imported yet.", "job_id": None, "status": None}
+    return {"data": rows, "season": season, "source": "PostgreSQL", "availability": "available" if rows else "awaiting_data", "unavailable_reason": None if rows else "Teams have not been imported yet.", "job_id": job.id if job else None, "status": job.status if job else None}
 
 
 @router.get("/constructors/{constructor_id}")

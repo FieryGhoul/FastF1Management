@@ -13,8 +13,9 @@ until its actual schema has been compared and a migration path prepared.
 
 For local development only, `POSTGRES_READ_PREVIEW=true` switches the seasons,
 calendar, event, standings, driver, team, circuit, session artifact and telemetry read endpoints to PostgreSQL/S3. The rest of the
-application still requires MongoDB, and missing data is not yet queued for
-import by these preview endpoints. Do not enable this mode in production.
+application still requires MongoDB. Missing season data is queued in PostgreSQL;
+the experimental season-only worker can be started with
+`python -m app.postgres_worker`. Do not enable this mode in production.
 
 ```powershell
 cd backend

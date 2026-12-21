@@ -13,6 +13,7 @@ from typing import Generator
 
 from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine, select, text
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from .config import get_settings
@@ -182,6 +183,18 @@ def init_database() -> None:
     Base.metadata.create_all(engine())
 
 
+def queue_job(db, kind: str, key: str, payload: dict, *, priority: int = 0) -> IngestionJob:
+    """Atomically deduplicate pending work, including concurrent requests."""
+    statement = pg_insert(IngestionJob).values(kind=kind, key=key, payload=payload, priority=priority)
+    statement = statement.on_conflict_do_nothing(index_elements=[IngestionJob.key], index_where=text("status IN ('queued', 'running')")).returning(IngestionJob.id)
+    job_id = db.execute(statement).scalar_one_or_none()
+    if job_id:
+        return db.get(IngestionJob, job_id)
+    job = db.execute(select(IngestionJob).where(IngestionJob.key == key, IngestionJob.status.in_(("queued", "running"))).with_for_update()).scalar_one()
+    job.priority = max(job.priority, priority)
+    return job
+
+
 @contextmanager
 def db_session() -> Generator:
     session = _SessionLocal or sessionmaker(engine(), expire_on_commit=False)
@@ -194,17 +207,23 @@ def db_session() -> Generator:
             raise
 
 
-def claim_job(db, lease: timedelta = timedelta(minutes=15)) -> IngestionJob | None:
+def claim_job(db, lease: timedelta = timedelta(minutes=15), kinds: tuple[str, ...] | None = None) -> IngestionJob | None:
     now = utcnow()
-    job = db.execute(select(IngestionJob).where(IngestionJob.status == "queued", IngestionJob.scheduled_for <= now).order_by(IngestionJob.priority.desc(), IngestionJob.scheduled_for, IngestionJob.created_at).with_for_update(skip_locked=True).limit(1)).scalar_one_or_none()
+    query = select(IngestionJob).where(IngestionJob.status == "queued", IngestionJob.scheduled_for <= now)
+    if kinds is not None:
+        query = query.where(IngestionJob.kind.in_(kinds))
+    job = db.execute(query.order_by(IngestionJob.priority.desc(), IngestionJob.scheduled_for, IngestionJob.created_at).with_for_update(skip_locked=True).limit(1)).scalar_one_or_none()
     if job:
         job.status, job.attempts, job.lease_until, job.updated_at = "running", job.attempts + 1, now + lease, now
     return job
 
 
-def recover_stale_jobs(db) -> int:
+def recover_stale_jobs(db, kinds: tuple[str, ...] | None = None) -> int:
     now = utcnow()
-    rows = db.execute(select(IngestionJob).where(IngestionJob.status == "running", IngestionJob.lease_until < now).with_for_update(skip_locked=True)).scalars()
+    query = select(IngestionJob).where(IngestionJob.status == "running", IngestionJob.lease_until < now)
+    if kinds is not None:
+        query = query.where(IngestionJob.kind.in_(kinds))
+    rows = db.execute(query.with_for_update(skip_locked=True)).scalars()
     count = 0
     for job in rows:
         job.status, job.progress, job.scheduled_for, job.error, job.lease_until = "queued", 0, now, "Recovered after worker lease expired.", None

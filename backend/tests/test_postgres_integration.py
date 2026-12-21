@@ -274,3 +274,35 @@ def test_scheduler_waits_for_session_and_deduplicates_jobs():
             assert db.query(IngestionJob).filter_by(key="season:2197").count() == 1
         finally:
             db.rollback()
+
+
+def test_postgres_admin_authentication_and_csrf():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import Session as DBSession
+    from app.database import AdminSession, engine
+    from app.postgres_read import get_postgres
+    from app.postgres_security import create_admin, login_attempts, router
+
+    init_database()
+    with DBSession(engine()) as db:
+        try:
+            create_admin(db, "integration-admin", "a-strong-local-password")
+            app = FastAPI()
+            app.include_router(router)
+            app.dependency_overrides[get_postgres] = lambda: db
+            login_attempts.clear()
+            with TestClient(app) as client:
+                assert client.get("/api/v1/admin/me").status_code == 401
+                assert client.post("/api/v1/admin/login", json={"username": "integration-admin", "password": "incorrect"}).status_code == 401
+                login = client.post("/api/v1/admin/login", json={"username": "integration-admin", "password": "a-strong-local-password"})
+                assert login.status_code == 200 and "HttpOnly" in login.headers["set-cookie"]
+                assert client.get("/api/v1/admin/me").json()["username"] == "integration-admin"
+                assert client.post("/api/v1/admin/logout").status_code == 403
+                assert client.post("/api/v1/admin/logout", headers={"X-CSRF-Token": login.json()["csrf_token"]}).status_code == 200
+                db.flush()
+                assert db.query(AdminSession).count() == 0
+                assert client.get("/api/v1/admin/me").status_code == 401
+        finally:
+            db.rollback()
+            login_attempts.clear()

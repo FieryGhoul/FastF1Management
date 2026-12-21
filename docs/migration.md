@@ -20,6 +20,12 @@ separate process to enqueue current-season refreshes. The scheduler does not
 yet handle historical backfill, track maps, or automatic telemetry backfill. Do not enable this
 mode in production.
 
+PostgreSQL administrator tables and authentication are implemented and tested
+but are not connected to the legacy application's admin routes yet. After
+running Alembic, a local test administrator can be initialized using
+`ADMIN_USERNAME` and an `ADMIN_PASSWORD` of at least 12 characters, then
+`python -m app.create_postgres_admin`. Never place those values in Git.
+
 ```powershell
 cd backend
 $env:MONGO_SOURCE_URL = 'mongodb+srv://readonly:...'

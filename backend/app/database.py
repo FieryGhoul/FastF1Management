@@ -196,6 +196,17 @@ class IngestionJob(Base, Timestamped):
     )
 
 
+class JobAttempt(Base):
+    __tablename__ = "job_attempts"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    job_id: Mapped[str] = mapped_column(ForeignKey("ingestion_jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    metrics: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+
 _engine = None
 _SessionLocal = None
 
@@ -255,6 +266,9 @@ def recover_stale_jobs(db, kinds: tuple[str, ...] | None = None) -> int:
     rows = db.execute(query.with_for_update(skip_locked=True)).scalars()
     count = 0
     for job in rows:
+        attempts = db.execute(select(JobAttempt).where(JobAttempt.job_id == job.id, JobAttempt.status == "running").with_for_update()).scalars()
+        for attempt in attempts:
+            attempt.status, attempt.finished_at = "abandoned", now
         job.status, job.progress, job.scheduled_for, job.error, job.lease_until = "queued", 0, now, "Recovered after worker lease expired.", None
         count += 1
     return count

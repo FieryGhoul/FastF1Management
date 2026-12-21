@@ -20,3 +20,16 @@ upstream calls per import separately using request instrumentation, not API
 response counts. Record import freshness, failed-job recovery and restore time
 with the actual test conditions. If any measurement is unavailable, mark it
 `not measured` rather than substituting a forecast.
+
+The PostgreSQL worker persists each attempt and exposes the most recent 100 at
+`GET /api/v1/admin/jobs/{job_id}/attempts` to authenticated administrators.
+The duration covers processing and publication, and the counters observe calls
+to the Python requests HTTP adapter and `urllib.request.urlopen`, plus observed
+429 and 5xx responses and exceptions. Requests served from requests-cache do
+not reach its adapter. These are not exact counts of upstream network requests:
+transport-level retries, other HTTP clients and unrelated calls in the worker
+process can affect the result. No URLs or credentials are stored in the metrics.
+Lease recovery marks an interrupted running attempt abandoned. A crash between
+job completion and saving its attempt metrics can leave an attempt marked
+running; missing metrics must not be interpreted as zero. This instrumentation
+has not yet measured a production import.

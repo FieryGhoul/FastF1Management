@@ -5,7 +5,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import delete
 
-from app.database import IngestionJob, claim_job, db_session, init_database, queue_job, recover_stale_jobs, utcnow
+from app.database import IngestionJob, JobAttempt, claim_job, db_session, init_database, queue_job, recover_stale_jobs, utcnow
 from app.migrate_mongo import migrate_reference, migrate_sessions
 from app.database import Artifact, DatasetStatus, SessionRecord, Standing
 import mongomock
@@ -25,12 +25,14 @@ def test_job_claim_and_expired_lease_recovery():
             job = claim_job(db, lease=timedelta(seconds=-1))
             assert job is not None and job.key == key
             assert job.status == "running" and job.attempts == 1
+            db.add(JobAttempt(job_id=job.id, attempt=1, status="running"))
         with db_session() as db:
             assert recover_stale_jobs(db) >= 1
         with db_session() as db:
             job = claim_job(db)
             assert job is not None and job.key == key
             assert job.attempts == 2 and job.lease_until > utcnow()
+            assert db.query(JobAttempt).filter_by(job_id=job.id).one().status == "abandoned"
     finally:
         with db_session() as db:
             db.execute(delete(IngestionJob).where(IngestionJob.key == key))
@@ -230,6 +232,8 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
         with db_session() as db:
             job = db.query(IngestionJob).filter_by(key=key).one()
             assert job.status == "completed" and job.attempts == 1
+            attempt = db.query(JobAttempt).filter_by(job_id=job.id).one()
+            assert attempt.status == "completed" and attempt.metrics["requests_adapter_calls"] == 0
             assert db.get(Season, year).payload["event_count"] == 1
             assert db.get(Session, f"{year}-1-R").event_id == f"{year}-1"
             assert db.get(Event, f"{year}-1").circuit_id == "worker-test-circuit"
@@ -277,6 +281,7 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
         with db_session() as db:
             retry = db.query(IngestionJob).filter_by(key=f"session:{session_id}", status="queued").one()
             assert retry.attempts == 2 and "Core session data is unavailable" in retry.error
+            assert [a.status for a in db.query(JobAttempt).filter_by(job_id=retry.id).order_by(JobAttempt.started_at).all()] == ["failed", "failed"]
             assert db.query(DatasetStatus).filter_by(subject=session_id, dataset="results").one().availability == "available"
         moto_server = pytest.importorskip("moto.server")
         import boto3
@@ -400,6 +405,7 @@ def test_postgres_admin_authentication_and_csrf():
             login_attempts.clear()
             with TestClient(app) as client:
                 assert client.get("/api/v1/admin/me").status_code == 401
+                assert client.get("/api/v1/admin/jobs/no-such-job/attempts").status_code == 401
                 assert client.post("/api/v1/admin/login", json={"username": "integration-admin", "password": "incorrect"}).status_code == 401
                 login = client.post("/api/v1/admin/login", json={"username": "integration-admin", "password": "a-strong-local-password"})
                 assert login.status_code == 200 and "HttpOnly" in login.headers["set-cookie"]
@@ -410,6 +416,8 @@ def test_postgres_admin_authentication_and_csrf():
                 queued = client.post("/api/v1/admin/sync", headers={"X-CSRF-Token": token}, json={"kind": "season", "season": 2020})
                 assert queued.status_code == 200
                 assert client.get("/api/v1/admin/jobs").json()["data"][0]["id"] == queued.json()["job_id"]
+                assert client.get(f"/api/v1/admin/jobs/{queued.json()['job_id']}/attempts").json() == {"data": []}
+                assert client.get("/api/v1/admin/jobs/no-such-job/attempts").status_code == 404
                 assert client.get("/api/v1/admin/archive").json()["phase"] == "not_supported"
                 assert client.post("/api/v1/admin/sync", headers={"X-CSRF-Token": token}, json={"kind": "backfill"}).status_code == 422
                 assert client.post("/api/v1/admin/logout").status_code == 403

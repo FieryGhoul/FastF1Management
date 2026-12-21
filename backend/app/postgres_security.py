@@ -10,7 +10,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session as DBSession
 
 from .config import get_settings
-from .database import AdminSession, AdminUser, Artifact, Circuit, DatasetStatus, IngestionJob, Season, queue_job, utcnow
+from .database import AdminSession, AdminUser, Artifact, Circuit, DatasetStatus, IngestionJob, JobAttempt, Season, queue_job, utcnow
 from .metrics import metrics
 from .postgres_read import get_postgres
 
@@ -141,6 +141,14 @@ def jobs(auth=Depends(active_session), db: DBSession = Depends(get_postgres)):
 @router.get("/metrics")
 def request_metrics(auth=Depends(active_session)):
     return metrics.snapshot()
+
+
+@router.get("/jobs/{job_id}/attempts")
+def job_attempts(job_id: str, auth=Depends(active_session), db: DBSession = Depends(get_postgres)):
+    if not db.get(IngestionJob, job_id):
+        raise HTTPException(404, "Job not found")
+    rows = db.scalars(select(JobAttempt).where(JobAttempt.job_id == job_id).order_by(JobAttempt.started_at.desc()).limit(100))
+    return {"data": [{"id": row.id, "attempt": row.attempt, "status": row.status, "started_at": row.started_at, "finished_at": row.finished_at, "metrics": row.metrics} for row in rows]}
 
 
 @router.get("/cache")

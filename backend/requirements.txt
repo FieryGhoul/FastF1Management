@@ -9,6 +9,7 @@ boto3>=1.35,<2
 pymongo>=4.11,<5
 mongomock>=4.3,<5
 fastf1>=3.8,<3.9
+requests>=2.32,<3
 pandas>=2.2,<3
 argon2-cffi==25.1.0
 python-multipart==0.0.20

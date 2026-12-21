@@ -8,8 +8,9 @@ from datetime import timedelta
 from sqlalchemy import func, select, text
 
 from .config import get_settings
-from .database import IngestionJob, claim_job, db_session, engine, recover_stale_jobs, utcnow
+from .database import IngestionJob, JobAttempt, claim_job, db_session, engine, recover_stale_jobs, utcnow
 from .fastf1_adapter import FastF1Adapter
+from .import_metrics import observe_import
 from .postgres_ingestion import fetch_season, persist_season, persist_session, persist_track, publish_telemetry, stage_telemetry
 
 logger = logging.getLogger("postgres-worker")
@@ -60,9 +61,16 @@ def _process_next_locked(adapter, min_interval_seconds):
         if job is None:
             return False
         job_id, attempt, kind, payload = job.id, job.attempts, job.kind, dict(job.payload)
+        attempt_record = JobAttempt(job_id=job_id, attempt=attempt, status="running")
+        db.add(attempt_record)
+        db.flush()
+        attempt_id = attempt_record.id
     stop = threading.Event()
     thread = threading.Thread(target=heartbeat, args=(job_id, attempt, stop), daemon=True)
     thread.start()
+    observer = observe_import()
+    metrics = observer.__enter__()
+    attempt_status = "failed"
     try:
         if kind == "season":
             bundle = fetch_season(adapter, int(payload["season"]))
@@ -88,6 +96,7 @@ def _process_next_locked(adapter, min_interval_seconds):
             else:
                 result = publish_telemetry(db, payload["session_id"], bundle)
             job.status, job.progress, job.error, job.lease_until, job.updated_at = "completed", 100, None, None, utcnow()
+        attempt_status = "completed"
         logger.info(json.dumps({"event": "sync.completed", "job_id": job_id, "result": result}))
     except Exception as exc:
         with db_session() as db:
@@ -98,8 +107,17 @@ def _process_next_locked(adapter, min_interval_seconds):
                 job.error, job.lease_until, job.updated_at = str(exc), None, utcnow()
         logger.exception("PostgreSQL ingestion failed for job %s", job_id)
     finally:
+        observer.__exit__(None, None, None)
         stop.set()
         thread.join(timeout=2)
+        try:
+            with db_session() as db:
+                record = db.get(JobAttempt, attempt_id, with_for_update=True)
+                if record and record.status == "running":
+                    record.status, record.finished_at, record.metrics = attempt_status, utcnow(), dict(metrics)
+            logger.info(json.dumps({"event": "ingestion.attempt", "job_id": job_id, "status": attempt_status, "metrics": metrics}))
+        except Exception:
+            logger.exception("Could not persist ingestion attempt metrics for job %s", job_id)
     return True
 
 

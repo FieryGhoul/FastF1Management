@@ -93,7 +93,7 @@ def migrate_sessions(db, source, store: ObjectStore | None, pilot_session: str |
                 # gzip metadata ensures a retry produces the same object key.
                 data = gzip.compress(json_util.dumps(telemetry, sort_keys=True, separators=(",", ":")).encode(), mtime=0)
                 obj = store.put(db, namespace=f"telemetry/{ident}", data=data, content_type="application/gzip")
-                upsert(db, Artifact, {"id": f"telemetry:{telemetry.get('_id')}", "session_id": ident, "kind": "telemetry-lap", "object_id": obj.id, "payload": {"driver": telemetry.get("driver"), "lap": telemetry.get("lap")}}, ["id"]); counts["telemetry_laps"] = counts.get("telemetry_laps", 0) + 1
+                upsert(db, Artifact, {"id": f"telemetry:{telemetry.get('_id')}", "session_id": ident, "kind": "telemetry-lap", "object_id": obj.id, "payload": {"driver": telemetry.get("driver"), "lap": telemetry.get("lap"), "lap_time": telemetry.get("lap_time")}}, ["id"]); counts["telemetry_laps"] = counts.get("telemetry_laps", 0) + 1
     return counts
 
 

@@ -70,50 +70,69 @@ def test_migration_retries_preserve_session_records():
             db.rollback()
 
 
-def test_postgres_read_routes_use_imported_records():
+def test_postgres_read_routes_use_imported_records(monkeypatch):
+    import gzip
+    from bson import json_util
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from sqlalchemy.orm import Session as DBSession
-    from app.database import engine
+    from app.database import S3Object, engine
+    from app import postgres_read
     from app.postgres_read import get_postgres, router
     from app.contracts import artifact_key
 
     init_database()
     source = mongomock.MongoClient().race_data
-    source.seasons.insert_one({"_id": 2001, "year": 2001})
+    source.seasons.insert_one({"_id": 2020, "year": 2020})
     source.circuits.insert_one({"_id": "preview-track", "slug": "preview-track", "name": "Preview Track", "map_data": {"points": [{"X": 1, "Y": 2}]}})
-    source.events.insert_one({"_id": "2001-99", "id": "2001-99", "season": 2001, "round": 99, "name": "Test Grand Prix", "circuit_slug": "preview-track", "sessions": []})
-    source.drivers.insert_one({"_id": "2001:preview", "season": 2001, "driverId": "preview", "driverCode": "TST"})
-    source.constructors.insert_one({"_id": "2001:team", "season": 2001, "constructorId": "team", "constructorName": "Test Team"})
-    source.sessions.insert_one({"_id": "2001-99-R", "event_id": "2001-99", "season": 2001, "round": 99, "code": "R", "name": "Race"})
-    source.artifacts.insert_one({"_id": artifact_key("2001-99-R", "results", {}), "session_id": "2001-99-R", "kind": "results", "payload": {"availability": "available", "data": [{"Position": 1}]}})
-    source.dataset_status.insert_one({"subject": "2001-99-R", "dataset": "results", "availability": "available", "source": "test", "last_synced_at": utcnow()})
-    source.standings.insert_one({"_id": "2001:latest:drivers", "season": 2001, "round": None, "kind": "drivers", "data": [{"position": 1}]})
+    source.events.insert_one({"_id": "2020-99", "id": "2020-99", "season": 2020, "round": 99, "name": "Test Grand Prix", "circuit_slug": "preview-track", "sessions": []})
+    source.drivers.insert_one({"_id": "2020:preview", "season": 2020, "driverId": "preview", "driverCode": "TST"})
+    source.constructors.insert_one({"_id": "2020:team", "season": 2020, "constructorId": "team", "constructorName": "Test Team"})
+    source.sessions.insert_one({"_id": "2020-99-R", "event_id": "2020-99", "season": 2020, "round": 99, "code": "R", "name": "Race"})
+    source.artifacts.insert_one({"_id": artifact_key("2020-99-R", "results", {}), "session_id": "2020-99-R", "kind": "results", "payload": {"availability": "available", "data": [{"Position": 1}]}})
+    source.dataset_status.insert_one({"subject": "2020-99-R", "dataset": "results", "availability": "available", "source": "test", "last_synced_at": utcnow()})
+    source.standings.insert_one({"_id": "2020:latest:drivers", "season": 2020, "round": None, "kind": "drivers", "data": [{"position": 1}]})
     with DBSession(engine()) as db:
         try:
             migrate_reference(db, source)
-            migrate_sessions(db, source, None, "2001-99-R")
+            migrate_sessions(db, source, None, "2020-99-R")
+            telemetry_data = gzip.compress(json_util.dumps({"driver": "TST", "lap": 2, "lap_time": 90000, "points": [{"Time": i, "Distance": i, "Speed": 100} for i in range(1600)]}).encode(), mtime=0)
+            class FakeStore:
+                def read(self, row):
+                    return telemetry_data
+            monkeypatch.setattr(postgres_read, "ObjectStore", FakeStore)
+            obj = S3Object(id="test-object", bucket="test", object_key="test-object", sha256="0" * 64, byte_size=len(telemetry_data), content_type="application/gzip")
+            db.add(obj)
+            db.flush()
+            db.add(Artifact(id="test-telemetry", session_id="2020-99-R", kind="telemetry-lap", object_id=obj.id, payload={"driver": "TST", "lap": 2, "lap_time": 90000}))
+            db.add(DatasetStatus(id="test-telemetry-status", subject="2020-99-R", dataset="telemetry", availability="available", source="test", last_synced_at=utcnow()))
+            db.flush()
             app = FastAPI()
             app.include_router(router)
             app.dependency_overrides[get_postgres] = lambda: db
             with TestClient(app) as client:
-                assert 2001 in client.get("/api/v1/seasons").json()["synced"]
-                assert client.get("/api/v1/calendar/2001").json()["data"][0]["name"] == "Test Grand Prix"
-                assert client.get("/api/v1/events/2001/99").json()["data"]["id"] == "2001-99"
-                assert client.get("/api/v1/events/2001/98").status_code == 404
-                assert client.get("/api/v1/standings/2001/drivers").json()["data"] == [{"position": 1}]
-                assert client.get("/api/v1/standings/2001/drivers?round=1").json()["availability"] == "awaiting_data"
-                assert client.get("/api/v1/drivers?season=2001").json()["data"][0]["driverRole"] == "race"
-                assert client.get("/api/v1/drivers/preview?season=2001").json()["data"]["driverCode"] == "TST"
-                assert client.get("/api/v1/constructors/team?season=2001").json()["data"]["constructorName"] == "Test Team"
+                assert 2020 in client.get("/api/v1/seasons").json()["synced"]
+                assert client.get("/api/v1/calendar/2020").json()["data"][0]["name"] == "Test Grand Prix"
+                assert client.get("/api/v1/events/2020/99").json()["data"]["id"] == "2020-99"
+                assert client.get("/api/v1/events/2020/98").status_code == 404
+                assert client.get("/api/v1/standings/2020/drivers").json()["data"] == [{"position": 1}]
+                assert client.get("/api/v1/standings/2020/drivers?round=1").json()["availability"] == "awaiting_data"
+                assert client.get("/api/v1/drivers?season=2020").json()["data"][0]["driverRole"] == "race"
+                assert client.get("/api/v1/drivers/preview?season=2020").json()["data"]["driverCode"] == "TST"
+                assert client.get("/api/v1/constructors/team?season=2020").json()["data"]["constructorName"] == "Test Team"
                 assert "map_data" not in client.get("/api/v1/circuits").json()["data"][0]
                 assert client.get("/api/v1/circuits/preview-track").json()["data"]["event_count"] == 1
                 assert client.get("/api/v1/circuits/preview-track/map").json()["data"]["points"][0]["X"] == 1
-                assert client.get("/api/v1/sessions/2001-99-R/results").json()["data"] == [{"Position": 1}]
-                assert client.get("/api/v1/sessions/2001-99-R/summary").json()["data"]["name"] == "Race"
-                status = db.query(DatasetStatus).filter_by(subject="2001-99-R", dataset="results").one()
+                assert client.get("/api/v1/sessions/2020-99-R/results").json()["data"] == [{"Position": 1}]
+                assert client.get("/api/v1/sessions/2020-99-R/summary").json()["data"]["name"] == "Race"
+                telemetry = client.get("/api/v1/sessions/2020-99-R/telemetry?drivers=TST&laps=2&channels=Speed").json()
+                assert telemetry["availability"] == "available"
+                assert telemetry["data"]["traces"][0]["returned_point_count"] == 800
+                assert telemetry["data"]["traces"][0]["points"][0]["Speed"] == 100
+                assert client.get("/api/v1/sessions/2020-99-R/telemetry?laps=0").status_code == 422
+                status = db.query(DatasetStatus).filter_by(subject="2020-99-R", dataset="results").one()
                 status.availability = "awaiting_data"
                 db.flush()
-                assert client.get("/api/v1/sessions/2001-99-R/results").json()["data"] == []
+                assert client.get("/api/v1/sessions/2020-99-R/results").json()["data"] == []
         finally:
             db.rollback()

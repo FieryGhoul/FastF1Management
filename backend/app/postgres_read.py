@@ -3,16 +3,22 @@
 These endpoints never contact FastF1. The router is independently testable;
 the legacy API remains the default until all routes and workers are migrated.
 """
+import gzip
+import math
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
+import numpy as np
+from bson import json_util
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DBSession
 
 from .contracts import driver_role, is_reserve_driver
 from .contracts import artifact_key
-from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, Season, Session, SessionRecord, Standing, db_session
+from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, S3Object, Season, Session, SessionRecord, Standing, db_session
+from .object_store import ObjectStore
+from .serialization import merged_telemetry_points, telemetry_points
 
 router = APIRouter(prefix="/api/v1")
 
@@ -136,6 +142,69 @@ def circuit_map(slug: str, db: DBSession = Depends(get_postgres)):
     if not payload.get("map_data"):
         return {"availability": "unavailable", "unavailable_reason": "No circuit outline has been imported.", "data": None, "source": "PostgreSQL"}
     return {"availability": "available", "data": payload["map_data"], "source": payload.get("map_source_attribution") or "FastF1 position data", "source_url": payload.get("map_source_url"), "reference_session": payload.get("map_reference_session")}
+
+
+@router.get("/sessions/{session_id}/telemetry")
+def telemetry(session_id: str, drivers: str = "", laps: str = Query("fastest", max_length=16), channels: str = "all", stream: Literal["merged", "car", "position"] = "merged", db: DBSession = Depends(get_postgres)):
+    session = db.get(Session, session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    if session.season < 2018:
+        return {"availability": "unavailable", "unavailable_reason": "Telemetry is available from 2018 onward.", "data": None, "source": "PostgreSQL / S3"}
+    if session.starts_at and datetime.now(timezone.utc) < session.starts_at + timedelta(hours=4 if session.code == "R" else 2, minutes=90):
+        now = datetime.now(timezone.utc)
+        end = session.starts_at + timedelta(hours=4 if session.code == "R" else 2)
+        state_name = "scheduled" if now < session.starts_at else "in_progress" if now < end else "awaiting_data"
+        return {"availability": state_name, "unavailable_reason": "Detailed timing is available after the session.", "data": None, "source": "PostgreSQL / FastF1 schedule"}
+    selection = laps.strip().lower()
+    if selection != "fastest" and (not selection.isdigit() or int(selection) < 1):
+        raise HTTPException(422, "Lap must be 'fastest' or a positive number")
+    state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == "telemetry"))
+    if state is None or state.availability != "available":
+        return {"availability": state.availability if state else "awaiting_data", "unavailable_reason": state.unavailable_reason if state else "Telemetry ingestion is not complete for this session.", "data": None, "source": state.source if state else "PostgreSQL", "updated_at": state.last_synced_at if state else None}
+    rows = list(db.scalars(select(Artifact).where(Artifact.session_id == session_id, Artifact.kind == "telemetry-lap", Artifact.object_id.is_not(None))))
+    def lap_time(row):
+        value = row.payload.get("lap_time")
+        return float(value) if isinstance(value, (int, float)) and math.isfinite(value) and value > 0 else float("inf")
+    requested = [value.strip().upper() for value in drivers.split(",") if value.strip()][:2]
+    if not requested and rows:
+        fastest = min(rows, key=lap_time)
+        requested = [str(fastest.payload.get("driver") or "").upper()]
+    selected_channels = [item.strip() for item in channels.split(",") if item.strip() and len(item.strip()) <= 64][:64]
+    all_channels = channels.strip().lower() in {"", "all", "*"}
+    traces, available = [], set()
+    store = None
+    for code in requested:
+        matches = [row for row in rows if str(row.payload.get("driver") or "").upper() == code and (selection == "fastest" or row.payload.get("lap") == int(selection))]
+        if not matches:
+            continue
+        row = min(matches, key=lap_time)
+        obj = db.get(S3Object, row.object_id)
+        if obj is None:
+            raise HTTPException(503, "Telemetry object metadata is missing")
+        if store is None:
+            store = ObjectStore()
+        document = json_util.loads(gzip.decompress(store.read(obj)))
+        points = merged_telemetry_points(document) if stream == "merged" else telemetry_points(document, stream)
+        for point in points:
+            available.update(point.keys())
+        stride = max(1, math.ceil(len(points) / 1500))
+        keys = list(dict.fromkeys(["Distance", "Time", *selected_channels]))
+        sampled = [{key: value for key, value in point.items() if all_channels or key in keys} for point in points[::stride]]
+        count_key = "point_count" if stream == "merged" else f"{stream}_point_count"
+        traces.append({"driver": code, "lap": document.get("lap"), "lap_time": document.get("lap_time"), "point_count": document.get(count_key, len(points)), "returned_point_count": len(sampled), "points": sampled})
+    if not traces:
+        return {"availability": "unavailable", "unavailable_reason": "No stored telemetry matches the selected driver and lap.", "data": None, "source": "PostgreSQL / S3"}
+    if stream == "merged" and len(traces) == 2:
+        reference = [(point.get("Distance"), point.get("Time")) for point in traces[0]["points"] if point.get("Distance") is not None and point.get("Time") is not None]
+        if reference:
+            for point in traces[1]["points"]:
+                if point.get("Distance") is not None and point.get("Time") is not None:
+                    point["Delta"] = point["Time"] - float(np.interp(point["Distance"], [p[0] for p in reference], [p[1] for p in reference]))
+    returned = sorted(available) if all_channels else [channel for channel in selected_channels if channel in available]
+    if stream == "merged" and len(traces) == 2:
+        returned.append("Delta")
+    return {"availability": "available", "unavailable_reason": None, "data": {"stream": stream, "channels": returned, "available_channels": sorted(available), "traces": traces}, "source": "PostgreSQL / S3", "updated_at": state.last_synced_at}
 
 
 @router.get("/sessions/{session_id}/{kind}")

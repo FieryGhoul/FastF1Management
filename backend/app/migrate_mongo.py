@@ -10,8 +10,9 @@ import gzip
 import json
 import os
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any
 
+from bson import json_util
 from pymongo import MongoClient
 from sqlalchemy.dialects.postgresql import insert
 
@@ -45,7 +46,7 @@ def migrate_reference(db, source) -> dict[str, int]:
         upsert(db, Circuit, {"id": ident, "external_id": doc.get("external_id"), "name": str(doc.get("name") or ident), "country": doc.get("country"), "payload": payload}, ["id"]); counts["circuits"] = counts.get("circuits", 0) + 1
     for doc in source.events.find({}):
         payload = clean(doc); ident = str(doc.get("id") or doc.get("_id")); season, round_number = int(doc["season"]), int(doc["round"])
-        upsert(db, Event, {"id": ident, "season": season, "round_number": round_number, "circuit_id": doc.get("circuit_slug"), "name": str(doc.get("name") or ident), "starts_at": doc.get("date"), "payload": payload}, ["id"]); counts["events"] = counts.get("events", 0) + 1
+        upsert(db, Event, {"id": ident, "season": season, "round_number": round_number, "circuit_id": doc.get("circuit_slug"), "name": str(doc.get("name") or ident), "starts_at": None, "payload": payload}, ["id"]); counts["events"] = counts.get("events", 0) + 1
     for collection, model, field in (("drivers", Driver, "driverId"), ("constructors", Constructor, "constructorId")):
         for doc in source[collection].find({}):
             ident = str(doc.get("_id")); values = {"id": ident, "season": int(doc["season"]), field.replace("Id", "_id"): str(doc.get(field) or ident), "payload": clean(doc)}
@@ -61,11 +62,18 @@ def migrate_sessions(db, source, store: ObjectStore | None, pilot_session: str |
         upsert(db, Session, {"id": ident, "event_id": str(doc["event_id"]), "season": int(doc["season"]), "round_number": int(doc["round"]), "code": str(doc["code"]), "starts_at": doc.get("starts_at"), "payload": payload}, ["id"]); counts["sessions"] = counts.get("sessions", 0) + 1
         for collection, kind, identity in (("results", "result", lambda d: str(d.get("DriverNumber") or d.get("Driver") or d.get("Position"))), ("laps", "lap", lambda d: f"{d.get('Driver')}:{d.get('LapNumber')}"), ("strategies", "strategy", lambda d: f"{d.get('Driver')}:{d.get('Stint')}"), ("weather_samples", "weather", lambda d: str(d.get("Time"))), ("race_control_messages", "race-control", lambda d: str(d.get("Time")))):
             for row in source[collection].find({"session_id": ident}):
-                data = clean(row); key = identity(row)
-                upsert(db, SessionRecord, {"id": f"{ident}:{kind}:{key}", "session_id": ident, "kind": kind, "identity": key, "position": row.get("Position"), "driver_code": row.get("Driver"), "occurred_at": row.get("Time") if isinstance(row.get("Time"), datetime) else None, "payload": data}, ["id"]); counts[collection] = counts.get(collection, 0) + 1
+                data = clean(row); key = str(row.get("_id") or identity(row))
+                position = row.get("Position")
+                try:
+                    position = int(position) if position is not None else None
+                except (TypeError, ValueError, OverflowError):
+                    position = None
+                upsert(db, SessionRecord, {"id": f"{ident}:{kind}:{key}", "session_id": ident, "kind": kind, "identity": key, "position": position, "driver_code": row.get("Driver"), "occurred_at": row.get("Time") if isinstance(row.get("Time"), datetime) else None, "payload": data}, ["id"]); counts[collection] = counts.get(collection, 0) + 1
         if store:
             for telemetry in source.telemetry_laps.find({"session_id": ident}):
-                data = gzip.compress(json.dumps(clean(telemetry), separators=(",", ":")).encode())
+                # Extended JSON preserves BSON binary telemetry streams; fixed
+                # gzip metadata ensures a retry produces the same object key.
+                data = gzip.compress(json_util.dumps(telemetry, sort_keys=True, separators=(",", ":")).encode(), mtime=0)
                 obj = store.put(db, namespace=f"telemetry/{ident}", data=data, content_type="application/gzip")
                 upsert(db, Artifact, {"id": f"telemetry:{telemetry.get('_id')}", "session_id": ident, "kind": "telemetry-lap", "object_id": obj.id, "payload": {"driver": telemetry.get("driver"), "lap": telemetry.get("lap")}}, ["id"]); counts["telemetry_laps"] = counts.get("telemetry_laps", 0) + 1
     return counts

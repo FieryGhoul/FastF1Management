@@ -1,6 +1,8 @@
 # MongoDB to PostgreSQL/S3 migration
 
-The migration command is intentionally credential-free in source control. Set
+The migration command is a work in progress and is not ready for production:
+it does not yet migrate or verify every collection. Do not use it for cutover.
+It is intentionally credential-free in source control. Set
 `MONGO_SOURCE_URL` as a read-only source URI and `DATABASE_URL` outside Git.
 Set normal AWS credentials and `S3_BUCKET` when copying telemetry.
 
@@ -13,7 +15,7 @@ python -m app.migrate_mongo --pilot-session 2025-1-R
 python -m app.migrate_mongo
 ```
 
-`--dry-run` only reports collection counts. A pilot copies one complete session,
+`--dry-run` only reports collection counts. The current pilot attempts one session,
 its results/laps/strategy/weather/race-control rows and compressed telemetry
 objects. It can be rerun: primary keys, natural unique constraints and
 checksum-addressed S3 keys make the operation idempotent.

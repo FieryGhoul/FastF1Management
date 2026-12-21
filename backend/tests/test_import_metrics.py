@@ -31,6 +31,7 @@ def test_counts_network_adapter_calls_and_restores_hooks():
                 requests.get(base + "/limited")
         assert metrics["requests_adapter_calls"] == 2
         assert metrics["http_429"] == 1
+        assert metrics["http_4xx"] == 1
         assert metrics["duration_seconds"] >= 0
         assert HTTPAdapter.send is original
     finally:

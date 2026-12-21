@@ -42,6 +42,13 @@ Season imports reject empty schedules and preserve existing standings and
 rosters when their refresh is empty. Session imports reject an empty dataset
 if records for that dataset already exist. These checks reduce accidental data
 loss but cannot detect every plausible partial upstream response.
+For 2018+ sessions, the worker also requires every core dataset to load and
+requires nonempty results and laps before publication. A genuinely cancelled
+or permanently unavailable session may therefore exhaust its retries and need
+operator review. Full archive runs reimport older partial modern sessions rather
+than treating unavailable status markers as proof of completion. The current
+season scheduler also queues incomplete modern sessions, subject to its
+existing queue cap and exhausted-job safeguards.
 
 The experimental `uvicorn app.postgres_main:app` entry point uses PostgreSQL
 without connecting to MongoDB and includes PostgreSQL admin authentication and

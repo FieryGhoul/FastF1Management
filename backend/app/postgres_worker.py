@@ -17,6 +17,17 @@ from .postgres_ingestion import fetch_season, persist_season, persist_session, p
 logger = logging.getLogger("postgres-worker")
 LEASE = timedelta(minutes=15)
 WORKER_LOCK_ID = 725583928201
+MODERN_DATASETS = ("summary", "results", "laps", "strategy", "weather", "race-control")
+
+
+def validate_modern_session_bundle(bundle):
+    """Do not publish FastF1 partial loads as permanent unavailability."""
+    missing = [kind for kind in MODERN_DATASETS if bundle.get(kind, {}).get("availability") != "available"]
+    if missing:
+        raise RuntimeError(f"Core session data is unavailable ({', '.join(missing)}); retrying instead of publishing a partial import")
+    for kind in ("results", "laps"):
+        if not isinstance(bundle[kind].get("data"), list) or not bundle[kind]["data"]:
+            raise RuntimeError(f"Core session data is unavailable ({kind} is empty); retrying instead of publishing a partial import")
 
 
 def heartbeat(job_id, attempt, stop):
@@ -78,8 +89,8 @@ def _process_next_locked(adapter, min_interval_seconds):
         elif kind == "session":
             bundle = adapter.session_bundle(payload["session_id"])
             year = int(payload["session_id"].split("-", 1)[0])
-            if year >= 2018 and any(bundle.get(dataset, {}).get("availability") != "available" for dataset in ("summary", "results")):
-                raise RuntimeError("Core session data is unavailable; retrying instead of publishing a partial import")
+            if year >= 2018:
+                validate_modern_session_bundle(bundle)
         elif kind == "track":
             bundle = adapter.session_artifact(payload["session_id"], "track", {})
         elif kind == "portraits":

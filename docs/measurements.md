@@ -25,7 +25,7 @@ The PostgreSQL worker persists each attempt and exposes the most recent 100 at
 `GET /api/v1/admin/jobs/{job_id}/attempts` to authenticated administrators.
 The duration covers processing and publication, and the counters observe calls
 to the Python requests HTTP adapter and `urllib.request.urlopen`, plus observed
-429 and 5xx responses and exceptions. Requests served from requests-cache do
+4xx responses (including a separate 429 count), 5xx responses and exceptions. Requests served from requests-cache do
 not reach its adapter. These are not exact counts of upstream network requests:
 transport-level retries, other HTTP clients and unrelated calls in the worker
 process can affect the result. No URLs or credentials are stored in the metrics.
@@ -33,6 +33,22 @@ Lease recovery marks an interrupted running attempt abandoned. A crash between
 job completion and saving its attempt metrics can leave an attempt marked
 running; missing metrics must not be interpreted as zero. This instrumentation
 has not yet measured a production import.
+
+On 2026-12-21, an isolated local PostgreSQL database imported the real 2023
+season from a fresh temporary FastF1 cache. The completed attempt took 32.751
+seconds and observed six requests adapter calls. A subsequent Bahrain race
+attempt took 7.684 seconds and observed 18 adapter calls; neither attempt
+recorded a 429 or 5xx response. The race attempt nevertheless logged failures
+loading FastF1 timing, weather and race-control data, and incorrectly completed
+with 20 result rows but those datasets unavailable. It is not a complete race
+weekend or a verified migration. The counters do not cover every possible
+transport retry or client, and these observations are not rate-limit guarantees.
+The worker now rejects incomplete modern-session bundles for retry rather than
+publishing them; this favors visible failure for legitimately unavailable data
+until a reliable way to distinguish permanent absence is established. Replaying
+the stored partial bundle through the updated validator rejected laps, strategy,
+weather and race-control, without making another upstream request. A successful
+full reimport has not yet been observed.
 
 The PostgreSQL preview reads the current driver portrait index from PostgreSQL;
 the scheduler queues a refresh roughly every six hours and the worker fetches

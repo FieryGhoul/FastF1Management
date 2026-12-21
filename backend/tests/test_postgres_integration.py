@@ -241,7 +241,7 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
         def standings(self, year, kind):
             return [{"position": 1}]
         def session_bundle(self, session_id):
-            return {kind: {"availability": "available", "source": "test", "data": ({"name": "Race"} if kind == "summary" else [{"DriverId": "worker-test", "LapNumber": 1}] if kind == "laps" else [])} for kind in ("summary", "results", "laps", "strategy", "weather", "race-control")}
+            return {kind: {"availability": "available", "source": "test", "data": ({"name": "Race"} if kind == "summary" else [{"DriverId": "worker-test", "LapNumber": 1}] if kind == "laps" else [{"Position": 1}] if kind == "results" else [])} for kind in ("summary", "results", "laps", "strategy", "weather", "race-control")}
         def iter_session_telemetry_laps(self, session_id):
             yield {"driver": "TST", "lap": 1, "lap_time": 90000, "car_points": [{"Time": 0, "Speed": 200}], "position_points": [{"Time": 0, "Distance": 0}]}
         def session_artifact(self, session_id, kind, options):
@@ -441,6 +441,31 @@ def test_empty_refresh_does_not_replace_previous_season_or_results():
             db.rollback()
 
 
+def test_scheduler_requeues_old_partial_modern_session():
+    from datetime import datetime, timezone
+    from sqlalchemy.orm import Session as DBSession
+    from app.database import Event, Season, Session, engine
+    from app.postgres_scheduler import schedule_once
+
+    now = datetime(2191, 4, 10, 12, tzinfo=timezone.utc)
+    init_database()
+    with DBSession(engine()) as db:
+        try:
+            db.execute(delete(IngestionJob))
+            db.add(Season(year=2191, payload={}))
+            db.flush()
+            db.add(Event(id="2191-1", season=2191, round_number=1, name="Test", payload={}))
+            db.flush()
+            db.add(Session(id="2191-1-R", event_id="2191-1", season=2191, round_number=1, code="R", starts_at=now - timedelta(days=3), payload={}))
+            db.add(DatasetStatus(id="2191-1-R:summary", subject="2191-1-R", dataset="summary", availability="available", source="test", last_synced_at=now - timedelta(days=3)))
+            db.add(DatasetStatus(id="2191-1-R:laps", subject="2191-1-R", dataset="laps", availability="unavailable", source="test", last_synced_at=now - timedelta(days=3)))
+            db.flush()
+            schedule_once(db, now)
+            assert db.query(IngestionJob).filter_by(key="session:2191-1-R", status="queued").count() == 1
+        finally:
+            db.rollback()
+
+
 def test_on_demand_reads_do_not_recreate_exhausted_jobs():
     from sqlalchemy.orm import Session as DBSession
     from app.database import engine
@@ -515,14 +540,17 @@ def test_full_archive_schedules_session_telemetry_and_track_in_order():
             db.flush()
             db.get(Event, "2192-1").circuit_id = "archive-test"
             run = ArchiveRun(start_year=2192, end_year=2192, current_year=2192, include_telemetry=True, status="running", phase="season")
-            db.add(run)
+            db.add_all([run, IngestionJob(kind="session", key="session:2192-1-R", payload={"session_id": "2192-1-R"}, status="completed")])
             db.flush()
             assert advance_archive(db)
             db.flush()
-            job = db.query(IngestionJob).filter_by(key="session:2192-1-R").one()
+            assert db.query(IngestionJob).filter_by(key="session:2192-1-R").count() == 2
+            job = db.query(IngestionJob).filter_by(key="session:2192-1-R", status="queued").one()
             job.status = "completed"
             for dataset in CORE:
                 db.add(DatasetStatus(id=f"2192-1-R:{dataset}", subject="2192-1-R", dataset=dataset, availability="available", source="test"))
+            for kind in ("result", "lap"):
+                db.add(SessionRecord(id=f"2192-1-R:{kind}:1", session_id="2192-1-R", kind=kind, identity="1", payload={}))
             db.flush()
             assert advance_archive(db)
             db.flush()

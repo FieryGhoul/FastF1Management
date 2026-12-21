@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from sqlalchemy import func, select
 
-from .database import ArchiveRun, Circuit, DatasetStatus, Event, IngestionJob, Session, queue_job, utcnow
+from .database import ArchiveRun, Circuit, DatasetStatus, Event, IngestionJob, Session, SessionRecord, queue_job, utcnow
 
 CORE = ("summary", "results", "laps", "strategy", "weather", "race-control")
 SEASON_DATASETS = ("calendar", "drivers", "constructors", "circuits", "drivers_standings", "constructors_standings")
@@ -23,8 +23,9 @@ def advance_archive(db, now=None):
     def request(kind, subject, payload):
         key = f"{kind}:{subject}"
         latest = db.scalar(select(IngestionJob).where(IngestionJob.key == key).order_by(IngestionJob.created_at.desc(), IngestionJob.id.desc()).limit(1))
+        already_requested = run.phase == kind and run.subject == str(subject)
         run.subject, run.phase, run.updated_at = str(subject), kind, now
-        if latest and latest.status in ("failed", "completed"):
+        if latest and (latest.status == "failed" or (latest.status == "completed" and already_requested)):
             run.status = "failed"
             run.error = f"{key}: latest job is {latest.status}, but required data is missing; inspect the job before restarting."
             return False
@@ -48,7 +49,12 @@ def advance_archive(db, now=None):
             if now < end:
                 continue
             states = {row.dataset: row.availability for row in db.scalars(select(DatasetStatus).where(DatasetStatus.subject == session.id))}
-            if any(states.get(name) not in ("available", "unavailable") for name in CORE):
+            valid_states = ("available",) if year >= 2018 else ("available", "unavailable")
+            core_missing = any(states.get(name) not in valid_states for name in CORE)
+            if year >= 2018 and not core_missing:
+                present = set(db.scalars(select(SessionRecord.kind).where(SessionRecord.session_id == session.id, SessionRecord.kind.in_(("result", "lap"))).distinct()))
+                core_missing = not {"result", "lap"}.issubset(present)
+            if core_missing:
                 return request("session", session.id, {"session_id": session.id})
             if year >= 2018 and session.code.upper() == "R":
                 if states.get("telemetry") not in ("available", "unavailable"):

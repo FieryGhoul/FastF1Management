@@ -7,8 +7,8 @@ from datetime import timedelta
 from sqlalchemy import func, select
 
 from .config import get_settings
-from .database import Artifact, Circuit, DatasetStatus, Event, IngestionJob, Session, db_session, queue_job, utcnow
-from .postgres_archive import advance_archive
+from .database import Artifact, Circuit, DatasetStatus, Event, IngestionJob, Session, SessionRecord, db_session, queue_job, utcnow
+from .postgres_archive import CORE, advance_archive
 
 logger = logging.getLogger("postgres-scheduler")
 
@@ -46,9 +46,16 @@ def schedule_once(db, now=None):
         if now < end + timedelta(minutes=30):
             continue
         state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session.id, DatasetStatus.dataset == "summary"))
+        incomplete = False
+        if state is not None and session.season >= 2018:
+            states = {row.dataset: row.availability for row in db.scalars(select(DatasetStatus).where(DatasetStatus.subject == session.id, DatasetStatus.dataset.in_(CORE)))}
+            incomplete = any(states.get(name) != "available" for name in CORE)
+            if not incomplete:
+                present = set(db.scalars(select(SessionRecord.kind).where(SessionRecord.session_id == session.id, SessionRecord.kind.in_(("result", "lap"))).distinct()))
+                incomplete = not {"result", "lap"}.issubset(present)
         # A finished session receives refreshes for 24 hours; older sessions
         # are imported only if no completion marker exists.
-        if pending["session"] < 5 and (state is None or (now < end + timedelta(hours=24) and needs_refresh(state, now, timedelta(hours=2)))):
+        if pending["session"] < 5 and (state is None or incomplete or (now < end + timedelta(hours=24) and needs_refresh(state, now, timedelta(hours=2)))):
             added = int(queue_unless_failed(db, "session", f"session:{session.id}", {"session_id": session.id}))
             counts["session"] += added
             pending["session"] += added

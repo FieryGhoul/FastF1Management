@@ -9,6 +9,8 @@ import argparse
 import gzip
 import json
 import os
+import re
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
@@ -18,6 +20,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, Season, Session, SessionRecord, Standing, db_session, init_database
 from .object_store import ObjectStore
+from .postgres_ingestion import parse_time
 
 
 def clean(value: Any) -> Any:
@@ -39,6 +42,33 @@ def upsert(db, model, values: dict[str, Any], keys: list[str]) -> None:
     db.execute(statement.on_conflict_do_update(index_elements=keys, set_=updates))
 
 
+def migrate_status(db, state: dict, *, telemetry_copied: bool = True) -> None:
+    subject, dataset = str(state["subject"]), str(state["dataset"])
+    timestamp = state.get("last_synced_at")
+    if not isinstance(timestamp, datetime):
+        raise ValueError(f"Missing source timestamp for {subject}:{dataset}; refusing to invent freshness")
+    availability = str(state.get("availability", "unavailable"))
+    reason = state.get("unavailable_reason")
+    if dataset == "telemetry" and availability == "available" and not telemetry_copied:
+        availability = "awaiting_data"
+        reason = "Telemetry objects were not copied during this migration."
+    upsert(db, DatasetStatus, {"id": f"{subject}:{dataset}", "subject": subject, "dataset": dataset, "availability": availability, "source": str(state.get("source") or "unknown"), "checksum": state.get("checksum"), "unavailable_reason": reason, "last_synced_at": timestamp}, ["id"])
+
+
+def verify_telemetry_coverage(source, session_id: str) -> None:
+    def identity(driver, lap):
+        if not driver or lap is None:
+            raise ValueError(f"Invalid telemetry lap identity in {session_id}")
+        try:
+            return str(driver), float(lap)
+        except (ValueError, TypeError):
+            raise ValueError(f"Invalid telemetry lap identity in {session_id}") from None
+    expected = Counter(identity(row.get("Driver"), row.get("LapNumber")) for row in source.laps.find({"session_id": session_id}, {"Driver": 1, "LapNumber": 1}))
+    actual = Counter(identity(row.get("driver"), row.get("lap")) for row in source.telemetry_laps.find({"session_id": session_id}, {"driver": 1, "lap": 1}))
+    if not actual or any(count != 1 for count in actual.values()) or (expected and expected != actual):
+        raise ValueError(f"Telemetry coverage is incomplete for {session_id}; refusing to publish available status")
+
+
 def migrate_reference(db, source) -> dict[str, int]:
     counts: dict[str, int] = {}
     for doc in source.seasons.find({}):
@@ -49,7 +79,7 @@ def migrate_reference(db, source) -> dict[str, int]:
         upsert(db, Circuit, {"id": ident, "external_id": doc.get("external_id"), "name": str(doc.get("name") or ident), "country": doc.get("country"), "payload": payload}, ["id"]); counts["circuits"] = counts.get("circuits", 0) + 1
     for doc in source.events.find({}):
         payload = clean(doc); ident = str(doc.get("id") or doc.get("_id")); season, round_number = int(doc["season"]), int(doc["round"])
-        upsert(db, Event, {"id": ident, "season": season, "round_number": round_number, "circuit_id": doc.get("circuit_slug"), "name": str(doc.get("name") or ident), "starts_at": None, "payload": payload}, ["id"]); counts["events"] = counts.get("events", 0) + 1
+        upsert(db, Event, {"id": ident, "season": season, "round_number": round_number, "circuit_id": doc.get("circuit_slug"), "name": str(doc.get("name") or ident), "starts_at": parse_time(doc.get("event_date")), "payload": payload}, ["id"]); counts["events"] = counts.get("events", 0) + 1
     for collection, model, field in (("drivers", Driver, "driverId"), ("constructors", Constructor, "constructorId")):
         for doc in source[collection].find({}):
             ident = str(doc.get("_id")); values = {"id": ident, "season": int(doc["season"]), field.replace("Id", "_id"): str(doc.get(field) or ident), "payload": clean(doc)}
@@ -57,6 +87,10 @@ def migrate_reference(db, source) -> dict[str, int]:
     for doc in source.standings.find({}):
         upsert(db, Standing, {"id": str(doc["_id"]), "season": int(doc["season"]), "round_number": doc.get("round"), "kind": str(doc["kind"]), "payload": clean(doc)}, ["id"])
         counts["standings"] = counts.get("standings", 0) + 1
+    for state in source.dataset_status.find({}):
+        if re.fullmatch(r"(?:all|\d{4}(?:-\d+)?)", str(state.get("subject", ""))):
+            migrate_status(db, state)
+            counts["reference_dataset_status"] = counts.get("reference_dataset_status", 0) + 1
     return counts
 
 
@@ -72,11 +106,9 @@ def migrate_sessions(db, source, store: ObjectStore | None, pilot_session: str |
             upsert(db, Artifact, {"id": str(artifact["_id"]), "session_id": ident, "kind": str(artifact["kind"]), "payload": clean(artifact)}, ["id"])
             counts["artifacts"] = counts.get("artifacts", 0) + 1
         for state in source.dataset_status.find({"subject": ident}):
-            dataset = str(state["dataset"])
-            timestamp = state.get("last_synced_at")
-            if not isinstance(timestamp, datetime):
-                raise ValueError(f"Missing source timestamp for {ident}:{dataset}; refusing to invent freshness")
-            upsert(db, DatasetStatus, {"id": f"{ident}:{dataset}", "subject": ident, "dataset": dataset, "availability": str(state.get("availability", "unavailable")), "source": str(state.get("source") or "unknown"), "checksum": state.get("checksum"), "unavailable_reason": state.get("unavailable_reason"), "last_synced_at": timestamp}, ["id"])
+            if state.get("dataset") == "telemetry" and state.get("availability") == "available" and store is not None:
+                verify_telemetry_coverage(source, ident)
+            migrate_status(db, state, telemetry_copied=store is not None)
             counts["dataset_status"] = counts.get("dataset_status", 0) + 1
         for collection, kind, identity in (("results", "result", lambda d: str(d.get("DriverNumber") or d.get("Driver") or d.get("Position"))), ("laps", "lap", lambda d: f"{d.get('Driver')}:{d.get('LapNumber')}"), ("strategies", "strategy", lambda d: f"{d.get('Driver')}:{d.get('Stint')}"), ("weather_samples", "weather", lambda d: str(d.get("Time"))), ("race_control_messages", "race-control", lambda d: str(d.get("Time")))):
             for row in source[collection].find({"session_id": ident}):

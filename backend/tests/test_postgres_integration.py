@@ -41,12 +41,14 @@ def test_migration_retries_preserve_session_records():
     source = mongomock.MongoClient().race_data
     source.seasons.insert_one({"_id": 2098, "year": 2098})
     source.circuits.insert_one({"_id": "integration-circuit", "name": "Test"})
-    source.events.insert_one({"_id": "2098-1", "id": "2098-1", "season": 2098, "round": 1, "name": "Test", "circuit_slug": "integration-circuit"})
+    source.events.insert_one({"_id": "2098-1", "id": "2098-1", "season": 2098, "round": 1, "name": "Test", "circuit_slug": "integration-circuit", "event_date": "2098-03-01T14:00:00Z"})
     source.sessions.insert_one({"_id": "2098-1-R", "event_id": "2098-1", "season": 2098, "round": 1, "code": "R", "starts_at": "2098-03-01T14:00:00+00:00"})
     source.sessions.insert_one({"_id": "2098-1-Q", "event_id": "2098-1", "season": 2098, "round": 1, "code": "Q"})
     source.standings.insert_one({"_id": "2098:latest:drivers", "season": 2098, "round": None, "kind": "drivers", "data": [{"position": 1}]})
     source.artifacts.insert_one({"_id": "test:2098-1-R:summary", "session_id": "2098-1-R", "kind": "summary", "payload": {"data": {"name": "Race"}}})
     source.dataset_status.insert_one({"subject": "2098-1-R", "dataset": "summary", "availability": "available", "source": "test", "last_synced_at": utcnow()})
+    source.dataset_status.insert_one({"subject": "2098-1-R", "dataset": "telemetry", "availability": "available", "source": "test", "last_synced_at": utcnow()})
+    source.dataset_status.insert_one({"subject": "2098", "dataset": "calendar", "availability": "available", "source": "test", "last_synced_at": utcnow()})
     source.race_control_messages.insert_many([
         {"_id": "message-a", "session_id": "2098-1-R", "Time": "00:01", "Message": "One"},
         {"_id": "message-b", "session_id": "2098-1-R", "Time": "00:01", "Message": "Two"},
@@ -63,7 +65,13 @@ def test_migration_retries_preserve_session_records():
             assert db.query(SessionRecord).filter_by(session_id="2098-1-R").count() == 2
             assert db.query(Standing).filter_by(season=2098).one().payload["data"][0]["position"] == 1
             assert db.query(Artifact).filter_by(session_id="2098-1-R").one().payload["payload"]["data"]["name"] == "Race"
-            assert db.query(DatasetStatus).filter_by(subject="2098-1-R").one().availability == "available"
+            assert db.query(DatasetStatus).filter_by(subject="2098-1-R", dataset="summary").one().availability == "available"
+            assert db.query(DatasetStatus).filter_by(subject="2098-1-R", dataset="telemetry").one().availability == "awaiting_data"
+            assert db.query(DatasetStatus).filter_by(subject="2098", dataset="calendar").one().availability == "available"
+            from app.database import Event
+            assert db.get(Event, "2098-1").starts_at.year == 2098
+            with pytest.raises(ValueError, match="Telemetry coverage is incomplete"):
+                migrate_sessions(db, source, object(), "2098-1-R")
             with pytest.raises(ValueError, match="matched no sessions"):
                 migrate_sessions(db, source, None, None, "missing")
         finally:

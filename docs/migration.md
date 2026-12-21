@@ -42,6 +42,11 @@ its results/laps/strategy/weather/race-control rows and compressed telemetry
 objects. It can be rerun: primary keys, natural unique constraints and
 checksum-addressed S3 keys make the operation idempotent.
 
+When `--skip-s3` is used for local diagnostics, available telemetry is marked
+`awaiting_data` rather than falsely marked available. With S3 enabled, the
+tool refuses to publish an available telemetry marker if its source objects
+are absent or their driver/lap identities do not match the stored lap archive.
+
 Before full migration, compare collection/row counts, sample checksums, all
 public API responses for the selected weekend, and telemetry chart data. Keep
 the old deployment intact and do not change DNS until the new service passes

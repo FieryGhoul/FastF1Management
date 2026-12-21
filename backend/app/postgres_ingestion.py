@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
 from .circuit_matching import circuit_match_score, country_variants
-from .contracts import artifact_key, driver_role, is_reserve_driver, stores_persistent_telemetry
+from .contracts import artifact_key, driver_role, is_reserve_driver
 from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, Season, Session, SessionRecord, Standing, db_session, utcnow
 from .fastf1_adapter import slugify
 from .object_store import ObjectStore
@@ -158,8 +158,10 @@ def persist_track(db, session_id, envelope):
 
 def stage_telemetry(adapter, session_id):
     """Upload immutable lap objects without holding a long DB transaction."""
-    if not stores_persistent_telemetry(session_id):
-        raise ValueError("Persistent telemetry is restricted to race sessions")
+    with db_session() as db:
+        session = db.get(Session, session_id)
+        if session is None or session.season < 2018:
+            raise ValueError("Telemetry requires a known session from 2018 onward")
     store = ObjectStore()
     staged, seen = [], set()
     for source in adapter.iter_session_telemetry_laps(session_id):

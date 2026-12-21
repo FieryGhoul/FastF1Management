@@ -1838,8 +1838,7 @@ export function SessionPage() {
     enabled: Boolean(sessionId),
   });
   const sessionYear = Number(sessionIdParts[0]);
-  const isRaceSession = sessionIdParts.at(-1)?.toUpperCase() === "R";
-  const telemetryEligible = isRaceSession && sessionYear >= 2018;
+  const telemetryEligible = sessionYear >= 2018;
   const storedTabs = availabilityQuery.data?.data?.tabs;
   const sessionTabs = useMemo(() => {
     const tabs = (storedTabs ?? ["Overview"]).filter(

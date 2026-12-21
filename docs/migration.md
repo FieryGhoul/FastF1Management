@@ -20,6 +20,15 @@ separate process to enqueue current-season refreshes. The scheduler does not
 yet handle historical backfill or automatic telemetry backfill. Do not enable this
 mode in production.
 
+In the PostgreSQL preview, opening the telemetry tab for a completed 2018+
+session requests a background import if none exists. This includes practice,
+qualifying and sprint sessions; it stores the session's lap telemetry in S3,
+so importing additional sessions increases object storage and request costs.
+The scheduler does not automatically import non-race telemetry. The worker
+requires the extracted lap identities to match the stored lap summaries before
+publishing, and leaves earlier telemetry in place if publication fails. Real
+non-race sessions still need production-data validation before cutover.
+
 Workers using the same PostgreSQL database serialize imports with a database
 advisory lock. The default `WORKER_MIN_JOB_INTERVAL_SECONDS=30` adds a pause
 between completed or failed job attempts, including after restarts. This limits

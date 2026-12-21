@@ -205,7 +205,7 @@ def session_availability(session_id: str, db: DBSession = Depends(get_postgres))
         return record_kind in present and states.get(dataset, "available") == "available"
     event = db.get(Event, session.event_id)
     circuit = db.get(Circuit, event.circuit_id) if event and event.circuit_id else None
-    available = {"Overview": True, "Results": dataset_available("results", "result"), "Laps": dataset_available("laps", "lap"), "Telemetry": session.season >= 2018 and session.code.upper() == "R", "Strategy": dataset_available("strategy", "strategy"), "Weather": dataset_available("weather", "weather"), "Race Control": dataset_available("race-control", "race-control"), "Track": bool(circuit and circuit.payload.get("map_data"))}
+    available = {"Overview": True, "Results": dataset_available("results", "result"), "Laps": dataset_available("laps", "lap"), "Telemetry": session.season >= 2018, "Strategy": dataset_available("strategy", "strategy"), "Weather": dataset_available("weather", "weather"), "Race Control": dataset_available("race-control", "race-control"), "Track": bool(circuit and circuit.payload.get("map_data"))}
     return {"availability": "available", "data": {"session_code": session.code, "tabs": [name for name, enabled in available.items() if enabled], "datasets": available}, "source": "PostgreSQL"}
 
 
@@ -251,7 +251,7 @@ def telemetry(session_id: str, drivers: str = "", laps: str = Query("fastest", m
     state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == "telemetry"))
     if state is None or state.availability != "available":
         job = None
-        if state is None and session.code == "R":
+        if state is None:
             lap_state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == "laps"))
             kind = "telemetry" if lap_state and lap_state.availability == "available" else "session"
             job = queue_on_demand(db, kind, f"{kind}:{session_id}", {"session_id": session_id}, priority=200)

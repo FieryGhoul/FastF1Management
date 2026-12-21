@@ -203,7 +203,7 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
 
     class Adapter:
         def schedule(self, year):
-            return [{"id": f"{year}-1", "round": 1, "name": "Worker Test Grand Prix", "country": "Testland", "location": "Worker Test", "sessions": [{"id": f"{year}-1-R", "code": "R", "starts_at": "2002-01-01T12:00:00Z"}]}]
+            return [{"id": f"{year}-1", "round": 1, "name": "Worker Test Grand Prix", "country": "Testland", "location": "Worker Test", "sessions": [{"id": f"{year}-1-R", "code": "R", "starts_at": "2002-01-01T12:00:00Z"}, {"id": f"{year}-1-Q", "code": "Q", "starts_at": "2002-01-01T10:00:00Z"}]}]
         def circuits(self, year):
             return [{"circuitId": "worker-test-circuit", "circuitName": "Worker Test Circuit", "country": "Testland", "locality": "Worker Test"}]
         def drivers(self, year):
@@ -310,6 +310,21 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
                 document = json_util.loads(gzip.decompress(ObjectStore().read(db.get(S3Object, row.object_id))))
                 assert telemetry_points(document, "car")[0]["Speed"] == 200
                 assert db.query(DatasetStatus).filter_by(subject=session_id, dataset="telemetry").one().availability == "available"
+            from fastapi.testclient import TestClient
+            from app.postgres_main import app
+            qualifying_id = f"{year}-1-Q"
+            with db_session() as db:
+                queue_job(db, "session", f"session:{qualifying_id}", {"session_id": qualifying_id}, priority=100001)
+            assert process_next(Adapter())
+            with TestClient(app) as client:
+                assert "Telemetry" in client.get(f"/api/v1/sessions/{qualifying_id}/availability").json()["data"]["tabs"]
+                response = client.get(f"/api/v1/sessions/{qualifying_id}/telemetry?drivers=TST").json()
+                assert response["status"] == "queued"
+            assert process_next(Adapter())
+            with TestClient(app) as client:
+                result = client.get(f"/api/v1/sessions/{qualifying_id}/telemetry?drivers=TST").json()
+                assert result["availability"] == "available"
+                assert result["data"]["traces"][0]["points"][0]["Speed"] == 200
         finally:
             server.stop()
             get_settings.cache_clear()
@@ -319,11 +334,16 @@ def test_season_worker_publishes_data_and_completes_job(monkeypatch):
             db.execute(delete(IngestionJob).where(IngestionJob.key == f"session:{year}-1-R"))
             db.execute(delete(IngestionJob).where(IngestionJob.key == f"telemetry:{year}-1-R"))
             db.execute(delete(IngestionJob).where(IngestionJob.key == f"track:{year}-1-R"))
+            db.execute(delete(IngestionJob).where(IngestionJob.key.in_((f"session:{year}-1-Q", f"telemetry:{year}-1-Q"))))
             db.execute(delete(DatasetStatus).where(DatasetStatus.subject == str(year)))
             db.execute(delete(DatasetStatus).where(DatasetStatus.subject == f"{year}-1-R"))
+            db.execute(delete(DatasetStatus).where(DatasetStatus.subject == f"{year}-1-Q"))
             db.execute(delete(SessionRecord).where(SessionRecord.session_id == f"{year}-1-R"))
+            db.execute(delete(SessionRecord).where(SessionRecord.session_id == f"{year}-1-Q"))
             db.execute(delete(Artifact).where(Artifact.session_id == f"{year}-1-R"))
+            db.execute(delete(Artifact).where(Artifact.session_id == f"{year}-1-Q"))
             db.execute(delete(S3Object).where(S3Object.object_key.like(f"race-data/telemetry/{year}-1-R/%")))
+            db.execute(delete(S3Object).where(S3Object.object_key.like(f"race-data/telemetry/{year}-1-Q/%")))
             for model in (Session, Event, Driver, Constructor, Standing):
                 db.execute(delete(model).where(model.season == year))
             db.execute(delete(Season).where(Season.year == year))

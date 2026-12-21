@@ -1,14 +1,18 @@
 """Transactional PostgreSQL ingestion; never called from a page request."""
 import hashlib
+import gzip
 import json
+from collections import Counter
 from datetime import datetime, timezone
 
+from bson import json_util
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
-from .contracts import artifact_key, driver_role, is_reserve_driver
-from .database import Artifact, Constructor, DatasetStatus, Driver, Event, Season, Session, SessionRecord, Standing, utcnow
-from .serialization import clean
+from .contracts import artifact_key, driver_role, is_reserve_driver, stores_persistent_telemetry
+from .database import Artifact, Constructor, DatasetStatus, Driver, Event, Season, Session, SessionRecord, Standing, db_session, utcnow
+from .object_store import ObjectStore
+from .serialization import TELEMETRY_POINTS_ENCODING, TELEMETRY_SCHEMA_VERSION, clean, compact_car_points, compact_distance_points, compress_telemetry_points
 
 
 def upsert(db, model, values, key="id"):
@@ -104,3 +108,48 @@ def persist_session(db, session_id, bundle):
         checksum = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
         upsert(db, DatasetStatus, {"id": f"{session_id}:{kind}", "subject": session_id, "dataset": kind, "availability": envelope["availability"], "source": envelope.get("source") or "FastF1", "unavailable_reason": envelope.get("unavailable_reason"), "checksum": checksum, "last_synced_at": now})
     return counts
+
+
+def stage_telemetry(adapter, session_id):
+    """Upload immutable lap objects without holding a long DB transaction."""
+    if not stores_persistent_telemetry(session_id):
+        raise ValueError("Persistent telemetry is restricted to race sessions")
+    store = ObjectStore()
+    staged, seen = [], set()
+    for source in adapter.iter_session_telemetry_laps(session_id):
+        item = dict(source)
+        driver, lap = str(item.get("driver") or ""), item.get("lap")
+        if not driver or lap is None or (driver, lap) in seen:
+            raise ValueError("Telemetry contains a missing or duplicate driver/lap identity")
+        seen.add((driver, lap))
+        merged = item.pop("points", [])
+        car = compact_car_points(item.pop("car_points", []) or merged)
+        position = compact_distance_points(item.pop("position_points", [])) or compact_distance_points(merged)
+        for stream, points in (("car", car), ("position", position)):
+            item[f"{stream}_points_compressed"] = compress_telemetry_points(points)
+            item[f"{stream}_points_encoding"] = TELEMETRY_POINTS_ENCODING
+            item[f"{stream}_point_count"] = len(points)
+        item.update(_id=f"{session_id}:{driver}:{lap}", session_id=session_id, schema_version=TELEMETRY_SCHEMA_VERSION, distance_normalized=True)
+        data = gzip.compress(json_util.dumps(item, sort_keys=True, separators=(",", ":")).encode(), mtime=0)
+        with db_session() as db:
+            obj = store.put(db, namespace=f"telemetry/{session_id}", data=data, content_type="application/gzip", schema_version=TELEMETRY_SCHEMA_VERSION)
+            staged.append({"id": f"telemetry:{item['_id']}", "object_id": obj.id, "driver": driver, "lap": lap, "lap_time": clean(item.get("lap_time"))})
+    return staged
+
+
+def publish_telemetry(db, session_id, staged):
+    """Publish all staged lap references together, after matching timing laps."""
+    if db.get(Session, session_id) is None:
+        raise ValueError(f"Unknown session: {session_id}")
+    expected = Counter((str(row.payload.get("Driver")), float(row.payload.get("LapNumber"))) for row in db.scalars(select(SessionRecord).where(SessionRecord.session_id == session_id, SessionRecord.kind == "lap")))
+    actual = Counter((str(row["driver"]), float(row["lap"])) for row in staged)
+    if expected and actual != expected:
+        raise ValueError("Telemetry driver/lap identities do not match stored timing laps")
+    previous = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == "telemetry"))
+    if not staged and previous and previous.availability == "available":
+        raise ValueError("Refusing to replace available telemetry with an empty import")
+    db.execute(delete(Artifact).where(Artifact.session_id == session_id, Artifact.kind == "telemetry-lap"))
+    for item in staged:
+        upsert(db, Artifact, {"id": item["id"], "session_id": session_id, "kind": "telemetry-lap", "object_id": item["object_id"], "payload": {"driver": item["driver"], "lap": item["lap"], "lap_time": item["lap_time"]}})
+    upsert(db, DatasetStatus, {"id": f"{session_id}:telemetry", "subject": session_id, "dataset": "telemetry", "availability": "available" if staged else "unavailable", "source": "FastF1", "unavailable_reason": None if staged else "No telemetry laps were published for this session.", "last_synced_at": utcnow()})
+    return {"telemetry_laps": len(staged)}

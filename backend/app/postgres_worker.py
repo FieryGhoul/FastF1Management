@@ -8,7 +8,7 @@ from datetime import timedelta
 from .config import get_settings
 from .database import IngestionJob, claim_job, db_session, recover_stale_jobs, utcnow
 from .fastf1_adapter import FastF1Adapter
-from .postgres_ingestion import fetch_season, persist_season, persist_session
+from .postgres_ingestion import fetch_season, persist_season, persist_session, publish_telemetry, stage_telemetry
 
 logger = logging.getLogger("postgres-worker")
 LEASE = timedelta(minutes=15)
@@ -29,8 +29,8 @@ def heartbeat(job_id, attempt, stop):
 
 def process_next(adapter):
     with db_session() as db:
-        recover_stale_jobs(db, kinds=("season", "session"))
-        job = claim_job(db, lease=LEASE, kinds=("season", "session"))
+        recover_stale_jobs(db, kinds=("season", "session", "telemetry"))
+        job = claim_job(db, lease=LEASE, kinds=("season", "session", "telemetry"))
         if job is None:
             return False
         job_id, attempt, kind, payload = job.id, job.attempts, job.kind, dict(job.payload)
@@ -40,13 +40,20 @@ def process_next(adapter):
     try:
         if kind == "season":
             bundle = fetch_season(adapter, int(payload["season"]))
-        else:
+        elif kind == "session":
             bundle = adapter.session_bundle(payload["session_id"])
+        else:
+            bundle = stage_telemetry(adapter, payload["session_id"])
         with db_session() as db:
             job = db.get(IngestionJob, job_id, with_for_update=True)
             if not job or job.status != "running" or job.attempts != attempt or not job.lease_until or job.lease_until <= utcnow():
                 raise RuntimeError("Job lease lost before publication")
-            result = persist_season(db, int(payload["season"]), bundle) if kind == "season" else persist_session(db, payload["session_id"], bundle)
+            if kind == "season":
+                result = persist_season(db, int(payload["season"]), bundle)
+            elif kind == "session":
+                result = persist_session(db, payload["session_id"], bundle)
+            else:
+                result = publish_telemetry(db, payload["session_id"], bundle)
             job.status, job.progress, job.error, job.lease_until, job.updated_at = "completed", 100, None, None, utcnow()
         logger.info(json.dumps({"event": "sync.completed", "job_id": job_id, "result": result}))
     except Exception as exc:

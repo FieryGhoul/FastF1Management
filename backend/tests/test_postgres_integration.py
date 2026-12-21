@@ -142,8 +142,8 @@ def test_postgres_read_routes_use_imported_records(monkeypatch):
             db.rollback()
 
 
-def test_season_worker_publishes_data_and_completes_job():
-    from app.database import Constructor, Driver, Event, Season, Session, Standing
+def test_season_worker_publishes_data_and_completes_job(monkeypatch):
+    from app.database import Constructor, Driver, Event, S3Object, Season, Session, Standing
     from app.postgres_worker import process_next
 
     class Adapter:
@@ -157,6 +157,8 @@ def test_season_worker_publishes_data_and_completes_job():
             return [{"position": 1}]
         def session_bundle(self, session_id):
             return {kind: {"availability": "available", "source": "test", "data": ({"name": "Race"} if kind == "summary" else [{"DriverId": "worker-test", "LapNumber": 1}] if kind == "laps" else [])} for kind in ("summary", "results", "laps", "strategy", "weather", "race-control")}
+        def iter_session_telemetry_laps(self, session_id):
+            yield {"driver": "TST", "lap": 1, "lap_time": 90000, "car_points": [{"Time": 0, "Speed": 200}], "position_points": [{"Time": 0, "Distance": 0}]}
 
     year = 2199
     key = "integration-test:season-worker"
@@ -193,14 +195,46 @@ def test_season_worker_publishes_data_and_completes_job():
             assert db.query(IngestionJob).filter_by(key=f"session:{session_id}", status="queued").count() == 1
             assert db.query(SessionRecord).filter_by(session_id=session_id, kind="lap").count() == 1
             assert db.query(DatasetStatus).filter_by(subject=session_id, dataset="laps").one().availability == "available"
+        moto_server = pytest.importorskip("moto.server")
+        import boto3
+        import gzip
+        from bson import json_util
+        from app.config import get_settings
+        from app.object_store import ObjectStore
+        from app.serialization import telemetry_points
+        server = moto_server.ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
+        server.start()
+        try:
+            host, port = server.get_host_and_port()
+            monkeypatch.setenv("S3_ENDPOINT_URL", f"http://{host}:{port}")
+            monkeypatch.setenv("S3_REGION", "us-east-1")
+            monkeypatch.setenv("S3_BUCKET", "f1-integration-test")
+            monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+            monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+            get_settings.cache_clear()
+            boto3.client("s3", endpoint_url=f"http://{host}:{port}", region_name="us-east-1").create_bucket(Bucket="f1-integration-test")
+            for _ in range(2):
+                with db_session() as db:
+                    queue_job(db, "telemetry", f"telemetry:{session_id}", {"session_id": session_id}, priority=100001)
+                assert process_next(Adapter()) is True
+            with db_session() as db:
+                row = db.query(Artifact).filter_by(session_id=session_id, kind="telemetry-lap").one()
+                document = json_util.loads(gzip.decompress(ObjectStore().read(db.get(S3Object, row.object_id))))
+                assert telemetry_points(document, "car")[0]["Speed"] == 200
+                assert db.query(DatasetStatus).filter_by(subject=session_id, dataset="telemetry").one().availability == "available"
+        finally:
+            server.stop()
+            get_settings.cache_clear()
     finally:
         with db_session() as db:
             db.execute(delete(IngestionJob).where(IngestionJob.key == key))
             db.execute(delete(IngestionJob).where(IngestionJob.key == f"session:{year}-1-R"))
+            db.execute(delete(IngestionJob).where(IngestionJob.key == f"telemetry:{year}-1-R"))
             db.execute(delete(DatasetStatus).where(DatasetStatus.subject == str(year)))
             db.execute(delete(DatasetStatus).where(DatasetStatus.subject == f"{year}-1-R"))
             db.execute(delete(SessionRecord).where(SessionRecord.session_id == f"{year}-1-R"))
             db.execute(delete(Artifact).where(Artifact.session_id == f"{year}-1-R"))
+            db.execute(delete(S3Object).where(S3Object.object_key.like(f"race-data/telemetry/{year}-1-R/%")))
             for model in (Session, Event, Driver, Constructor, Standing):
                 db.execute(delete(model).where(model.season == year))
             db.execute(delete(Season).where(Season.year == year))

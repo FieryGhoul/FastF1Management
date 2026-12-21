@@ -179,7 +179,12 @@ def telemetry(session_id: str, drivers: str = "", laps: str = Query("fastest", m
         raise HTTPException(422, "Lap must be 'fastest' or a positive number")
     state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == "telemetry"))
     if state is None or state.availability != "available":
-        return {"availability": state.availability if state else "awaiting_data", "unavailable_reason": state.unavailable_reason if state else "Telemetry ingestion is not complete for this session.", "data": None, "source": state.source if state else "PostgreSQL", "updated_at": state.last_synced_at if state else None}
+        job = None
+        if state is None and session.code == "R":
+            lap_state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == "laps"))
+            kind = "telemetry" if lap_state and lap_state.availability == "available" else "session"
+            job = queue_job(db, kind, f"{kind}:{session_id}", {"session_id": session_id}, priority=200)
+        return {"availability": state.availability if state else "awaiting_data", "unavailable_reason": state.unavailable_reason if state else "Telemetry ingestion is not complete for this session.", "data": None, "source": state.source if state else "PostgreSQL", "updated_at": state.last_synced_at if state else None, "job_id": job.id if job else None, "status": job.status if job else None}
     rows = list(db.scalars(select(Artifact).where(Artifact.session_id == session_id, Artifact.kind == "telemetry-lap", Artifact.object_id.is_not(None))))
     def lap_time(row):
         value = row.payload.get("lap_time")

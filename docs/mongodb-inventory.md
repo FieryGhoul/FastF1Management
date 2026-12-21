@@ -21,7 +21,7 @@ reported. Full migration refuses to run while those items remain unresolved.
 | weather_samples | Session weather, audit | PostgreSQL `session_records` |
 | race_control_messages | Session race control, audit | PostgreSQL `session_records` |
 | telemetry_laps | Session telemetry/driver roster, retention, archive audit | Private object storage plus PostgreSQL `artifacts` and `s3_objects` |
-| artifacts | Session datasets and generated views, audit | Session artifacts copied to PostgreSQL; artifacts without a session are not yet migrated |
+| artifacts | Session datasets and generated views, audit | Session artifacts copied to PostgreSQL; artifacts without a session archived in private S3 and indexed in PostgreSQL |
 | dataset_status | Availability, freshness, scheduler and archive views | Known season/event/session subjects copied; other subject forms are not yet migrated |
 | jobs | Public job polling, admin jobs/retry, worker, scheduler, websocket | Archived with `--include-operational`; old jobs are not automatically run or shown as new queue entries |
 | sync_controls | Archive/backfill coordination, admin archive status | Archived with `--include-operational`; old backfill is not automatically resumed |

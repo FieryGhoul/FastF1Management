@@ -115,9 +115,33 @@ def verify_weekend(db, source, store, event_id: str) -> dict:
     return {"event_id": event_id, "matched": not mismatches, "complete_weekend": not completeness, "completeness_issues": completeness, "counts": counts, "mismatches": mismatches, "scope": "session data and telemetry only; reference data, operational data and UI require separate verification"}
 
 
+def verify_unscoped_artifacts(db, source, store) -> dict:
+    mismatches = []
+    documents = list(source.artifacts.find({"session_id": None}))
+    targets = list(db.scalars(select(Artifact).where(Artifact.session_id.is_(None), Artifact.payload["encoding"].astext == "gzip-extended-json")))
+    if len(documents) != len(targets):
+        mismatches.append({"reason": "artifact counts differ", "source_count": len(documents), "target_count": len(targets)})
+    for document in documents:
+        ident = str(document["_id"])
+        artifact = db.get(Artifact, ident)
+        obj = db.get(S3Object, artifact.object_id) if artifact and artifact.object_id else None
+        if not artifact or artifact.session_id is not None or not obj or store is None:
+            mismatches.append({"identity": ident, "reason": "missing object reference or object-store access"})
+            continue
+        try:
+            decoded = json_util.loads(gzip.decompress(store.read(obj)))
+            if json_util.dumps(decoded, sort_keys=True) != json_util.dumps(document, sort_keys=True):
+                raise ValueError("object content differs")
+        except Exception as exc:
+            mismatches.append({"identity": ident, "reason": type(exc).__name__})
+    return {"matched": not mismatches, "source_count": len(documents), "target_count": len(targets), "mismatches": mismatches, "scope": "unscoped generated artifacts only"}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Compare one source weekend with PostgreSQL and S3 without writing data")
-    parser.add_argument("--event", required=True)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--event")
+    selection.add_argument("--unscoped-artifacts", action="store_true")
     parser.add_argument("--source-db", default=os.getenv("MONGO_SOURCE_DATABASE", "race_data"))
     args = parser.parse_args()
     uri = os.getenv("MONGO_SOURCE_URL")
@@ -125,9 +149,10 @@ def main():
         parser.error("MONGO_SOURCE_URL is required outside the repository")
     source = MongoClient(uri, tz_aware=True)[args.source_db]
     with db_session() as db:
-        result = verify_weekend(db, source, ObjectStore(), args.event)
+        store = ObjectStore()
+        result = verify_weekend(db, source, store, args.event) if args.event else verify_unscoped_artifacts(db, source, store)
     print(json.dumps(result, default=str, indent=2))
-    if not result["matched"] or not result["complete_weekend"]:
+    if not result["matched"] or (args.event and not result["complete_weekend"]):
         sys.exit(1)
 
 

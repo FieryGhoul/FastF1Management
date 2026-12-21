@@ -43,8 +43,8 @@ its results/laps/strategy/weather/race-control rows and compressed telemetry
 objects. It can be rerun: primary keys, natural unique constraints and
 checksum-addressed S3 keys make the operation idempotent.
 
-The dry run also flags non-empty operational and unknown collections, unscoped
-artifacts, and status subjects the importer does not recognize. A full run is
+The dry run also flags non-empty operational and unknown collections, counts
+unscoped artifacts, and reports status subjects the importer does not recognize. A full run is
 blocked while unknown or unhandled data is present, because skipping it could lose data;
 `--skip-s3` is restricted to pilot diagnostics. See the
 [static collection and route inventory](mongodb-inventory.md). The inventory
@@ -62,6 +62,12 @@ backfill checkpoints and failures are retained as archives, not automatically
 executed or displayed in the current admin UI. Their recovery and independent
 verification are required before cutover. S3 uploads made before a database
 transaction fails can remain as unreferenced objects.
+
+Unscoped generated artifacts are copied as private S3 objects under
+`<S3_PREFIX>/generated/unscoped/`, with references in PostgreSQL. After the
+full run, use `python -m app.verify_migration --unscoped-artifacts` to compare
+counts and source/object contents. These archived files are not yet exposed by
+a new application download UI.
 
 When `--skip-s3` is used for local diagnostics, available telemetry is marked
 `awaiting_data` rather than falsely marked available. With S3 enabled, the

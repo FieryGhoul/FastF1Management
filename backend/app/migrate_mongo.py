@@ -53,8 +53,8 @@ def inventory(source) -> dict:
     counts = {name: source[name].count_documents({}) for name in sorted(source.list_collection_names()) if not name.startswith("system.")}
     unknown = {name: count for name, count in counts.items() if name not in MAPPED_COLLECTIONS | UNMAPPED_OPERATIONAL_COLLECTIONS and count}
     unmapped = {name: count for name, count in counts.items() if name in UNMAPPED_OPERATIONAL_COLLECTIONS and count}
-    # The current migration only copies artifacts and statuses attached to a
-    # recognized session or reference subject. Identify the rest explicitly.
+    # Count unscoped artifacts separately for the S3 archive and identify
+    # statuses outside the currently supported subject patterns.
     unmatched_artifacts = source.artifacts.count_documents({"$or": [{"session_id": {"$exists": False}}, {"session_id": None}]})
     session_ids = {str(item["_id"]) for item in source.sessions.find({}, {"_id": 1})}
     subjects = [str(state.get("subject", "")) for state in source.dataset_status.find({}, {"subject": 1})]
@@ -152,6 +152,24 @@ def migrate_operational(db, source, store: ObjectStore) -> dict[str, int]:
     return counts
 
 
+def migrate_unscoped_artifacts(db, source, store: ObjectStore) -> int:
+    """Preserve generated artifacts without a session as private S3 objects."""
+    count = 0
+    for document in source.artifacts.find({"session_id": None}):
+        ident = str(document["_id"])
+        kind = str(document.get("kind") or "unknown")
+        if len(ident) > 256 or len(kind) > 64:
+            raise ValueError("Unscoped artifact identifier or kind exceeds the target schema limit")
+        existing = db.get(Artifact, ident)
+        if existing is not None and (existing.session_id is not None or existing.payload.get("encoding") != "gzip-extended-json"):
+            raise ValueError("An existing target artifact conflicts with an unscoped source artifact")
+        encoded = gzip.compress(json_util.dumps(document, sort_keys=True, separators=(",", ":")).encode(), mtime=0)
+        obj = store.put(db, namespace="generated/unscoped", data=encoded, content_type="application/gzip")
+        upsert(db, Artifact, {"id": ident, "session_id": None, "kind": kind, "object_id": obj.id, "payload": {"encoding": "gzip-extended-json", "source_id": ident}}, ["id"])
+        count += 1
+    return count
+
+
 def migrate_reference(db, source) -> dict[str, int]:
     counts: dict[str, int] = {}
     for doc in source.seasons.find({}):
@@ -234,7 +252,7 @@ def main() -> None:
         raise SystemExit("--skip-s3 is limited to pilot diagnostics; a full migration must copy objects.")
     if args.include_operational and (args.pilot_session or args.pilot_event or args.skip_s3):
         raise SystemExit("--include-operational is only supported during a full migration with object storage.")
-    if not (args.pilot_session or args.pilot_event) and ((report["unmapped_operational"] and not args.include_operational) or report["unknown_nonempty"] or report["artifacts_without_session"] or report["unrecognized_status_subjects"] or report["orphaned_session_statuses"] or report["orphaned_session_documents"]):
+    if not (args.pilot_session or args.pilot_event) and ((report["unmapped_operational"] and not args.include_operational) or report["unknown_nonempty"] or report["unrecognized_status_subjects"] or report["orphaned_session_statuses"] or report["orphaned_session_documents"]):
         raise SystemExit("Full migration is blocked: source has unmapped data. Run --dry-run and resolve every reported collection before continuing.")
     if not (args.pilot_session or args.pilot_event) and not args.verified_event:
         raise SystemExit("Full migration requires --verified-event identifying a previously migrated complete weekend.")
@@ -252,6 +270,8 @@ def main() -> None:
     with db_session() as db:
         result = migrate_reference(db, source)
         result.update(migrate_sessions(db, source, store, args.pilot_session, args.pilot_event))
+        if not (args.pilot_session or args.pilot_event):
+            result["unscoped_artifacts"] = migrate_unscoped_artifacts(db, source, store)
         if args.include_operational:
             result["operational_archived"] = migrate_operational(db, source, store)
     print(json.dumps({"migrated": result, "pilot_session": args.pilot_session, "pilot_event": args.pilot_event}, indent=2, default=str))

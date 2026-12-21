@@ -74,25 +74,34 @@ export function Layout({ children }: { children: ReactNode }) {
 
 export function UpdateBridge() {
   const client = useQueryClient();
-  useEffect(() => {
-    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    let retry: number | undefined;
-    let socket: WebSocket;
-    const connect = () => {
-      socket = new WebSocket(`${protocol}//${location.host}/api/v1/updates`);
-      socket.onclose = () => { retry = window.setTimeout(connect, 5_000); };
-      socket.onmessage = (event) => {
-        const payload = JSON.parse(event.data);
-        if (payload.event === "sync.completed") client.invalidateQueries();
-      };
-    };
-    connect();
-    return () => {
-      if (retry) window.clearTimeout(retry);
-      socket.close();
-    };
-  }, [client]);
+  useEffect(() => connectUpdateSocket(() => { void client.invalidateQueries(); }), [client]);
   return null;
+}
+
+export function connectUpdateSocket(onUpdate: () => void) {
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  let retry: number | undefined;
+  let socket: WebSocket;
+  let disposed = false;
+  const connect = () => {
+    if (disposed) return;
+    socket = new WebSocket(`${protocol}//${location.host}/api/v1/updates`);
+    socket.onclose = () => { if (!disposed) retry = window.setTimeout(connect, 5_000); };
+    socket.onmessage = (event) => {
+      try {
+        const payload = JSON.parse(event.data);
+        if (payload.event === "sync.completed") onUpdate();
+      } catch {
+        // Ignore malformed updates; normal query refresh remains available.
+      }
+    };
+  };
+  connect();
+  return () => {
+    disposed = true;
+    if (retry) window.clearTimeout(retry);
+    socket.close();
+  };
 }
 
 export function PageHeader({

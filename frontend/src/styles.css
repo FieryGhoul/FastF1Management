@@ -1321,6 +1321,11 @@ tbody tr:hover {
 .ops-grid button:hover {
   border-color: var(--accent);
 }
+.ops-grid button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+  border-color: var(--line);
+}
 .ops-grid svg {
   grid-row: span 2;
   color: var(--accent);

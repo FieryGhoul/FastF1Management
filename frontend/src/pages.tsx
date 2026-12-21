@@ -2302,7 +2302,8 @@ export function AdminPage() {
   const [username, setUsername] = useState("admin"),
     [password, setPassword] = useState(""),
     [csrf, setCsrf] = useState(sessionStorage.getItem("csrf") ?? ""),
-    [message, setMessage] = useState("");
+    [message, setMessage] = useState(""),
+    [syncing, setSyncing] = useState(false);
   const me = useQuery({
     queryKey: ["admin-me", csrf],
     queryFn: () =>
@@ -2364,6 +2365,7 @@ export function AdminPage() {
       });
       sessionStorage.setItem("csrf", result.csrf_token);
       setCsrf(result.csrf_token);
+      setPassword("");
       setMessage("Signed in.");
     } catch (err) {
       setMessage((err as Error).message);
@@ -2381,12 +2383,20 @@ export function AdminPage() {
               include_telemetry: kind === "full-backfill",
             }
           : { kind: "circuits", season: currentYear };
-    const result = await api<Job>("/admin/sync", {
-      method: "POST",
-      headers: { "X-CSRF-Token": csrf },
-      body: JSON.stringify(payload),
-    });
-    setMessage(`Queued ${result.job_id}`);
+    setSyncing(true);
+    try {
+      const result = await api<Job>("/admin/sync", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrf },
+        body: JSON.stringify(payload),
+      });
+      setMessage(`Queued ${result.job_id}`);
+      await jobs.refetch();
+    } catch (err) {
+      setMessage((err as Error).message);
+    } finally {
+      setSyncing(false);
+    }
   }
   const timingPosition = archive.data?.timing.position ?? 0;
   const timingTotal = archive.data?.timing.total ?? 0;
@@ -2395,6 +2405,7 @@ export function AdminPage() {
     : 0;
   const timingRate = archive.data?.timing.recent_sessions_per_hour;
   const timingEta = archive.data?.timing.estimated_seconds_remaining;
+  const archiveUnsupported = archive.data?.phase === "not_supported";
   return (
     <div className="page">
       <PageHeader
@@ -2427,30 +2438,30 @@ export function AdminPage() {
             />
           </label>
           <button className="button primary">Sign in</button>
-          {message && <p>{message}</p>}
+          {message && <p role="status">{message}</p>}
         </form>
       ) : (
         <>
           <div className="ops-grid">
-            <button onClick={() => sync("season")}>
+            <button disabled={syncing} onClick={() => sync("season")}>
               <CalendarDays />
               <b>Sync current season</b>
               <span>Schedule and session index</span>
             </button>
-            <button onClick={() => sync("circuits")}>
+            <button disabled={syncing || archiveUnsupported} onClick={() => sync("circuits")}>
               <Map />
               <b>Sync circuits</b>
-              <span>Jolpica identities and locations</span>
+              <span>{archiveUnsupported ? "Included in season sync" : "Jolpica identities and locations"}</span>
             </button>
-            <button onClick={() => sync("backfill")}>
+            <button disabled={syncing || archiveUnsupported} onClick={() => sync("backfill")}>
               <Database />
               <b>Queue historical index</b>
-              <span>Schedules, rosters and standings from 2000</span>
+              <span>{archiveUnsupported ? "Not available in this version" : "Schedules, rosters and standings from 2000"}</span>
             </button>
-            <button onClick={() => sync("full-backfill")}>
+            <button disabled={syncing || archiveUnsupported} onClick={() => sync("full-backfill")}>
               <Activity />
               <b>Queue full timing archive</b>
-              <span>2018+ laps, maps and per-lap telemetry</span>
+              <span>{archiveUnsupported ? "Not available in this version" : "2018+ laps, maps and per-lap telemetry"}</span>
             </button>
             <button onClick={() => cache.refetch()}>
               <Gauge />
@@ -2468,7 +2479,7 @@ export function AdminPage() {
             </button>
           </div>
           {message && (
-            <div className="operation-message">
+            <div className="operation-message" role="status">
               <Activity />
               {message}
             </div>
@@ -2490,7 +2501,7 @@ export function AdminPage() {
               >
                 {archive.data?.active || archive.data?.timing?.active
                   ? "loading"
-                  : archive.data?.phase ?? "checking"}
+                  : archiveUnsupported ? "not available" : archive.data?.phase ?? "checking"}
               </Status>
             </div>
             <div className="archive-progress">
@@ -2500,7 +2511,7 @@ export function AdminPage() {
                   {timingPosition.toLocaleString()} / {timingTotal.toLocaleString()} sessions
                 </strong>
                 <small>
-                  {timingTotal ? `${timingProgress.toFixed(1)}%` : "Preparing index"}
+                  {archiveUnsupported ? "Archive progress is not available yet" : timingTotal ? `${timingProgress.toFixed(1)}%` : "Preparing index"}
                   {archive.data?.timing.subject
                     ? ` · ${archive.data.timing.subject}`
                     : ""}
@@ -2532,7 +2543,7 @@ export function AdminPage() {
               />
               <Metric
                 label="Seasons"
-                value={`${archive.data?.coverage.seasons ?? 0}/27`}
+                value={archiveUnsupported ? String(archive.data?.coverage.seasons ?? "—") : `${archive.data?.coverage.seasons ?? 0}/27`}
               />
               <Metric
                 label="Circuit maps"
@@ -2548,11 +2559,11 @@ export function AdminPage() {
               />
               <Metric
                 label="Raw stream laps"
-                value={archive.data?.coverage.raw_stream_laps ?? 0}
+                value={archive.data?.coverage.raw_stream_laps ?? "—"}
               />
               <Metric
                 label="Outdated laps"
-                value={archive.data?.coverage.outdated_telemetry_laps ?? 0}
+                value={archive.data?.coverage.outdated_telemetry_laps ?? "—"}
               />
               <Metric
                 label="Failures"
@@ -2560,7 +2571,7 @@ export function AdminPage() {
               />
               <Metric
                 label="Recent rate"
-                value={timingRate ? `${timingRate.toFixed(1)}/hour` : "Calculating"}
+                value={archiveUnsupported ? "Not measured" : timingRate ? `${timingRate.toFixed(1)}/hour` : "Calculating"}
                 detail={
                   archive.data?.timing.rate_sample_size
                     ? `${archive.data.timing.rate_sample_size} verified sessions sampled`
@@ -2569,8 +2580,8 @@ export function AdminPage() {
               />
               <Metric
                 label="Estimated remaining"
-                value={compactEta(timingEta)}
-                detail="Rolling estimate from verified commits"
+                value={archiveUnsupported ? "Not measured" : compactEta(timingEta)}
+                detail={archiveUnsupported ? undefined : "Rolling estimate from verified commits"}
               />
               <Metric
                 label="Runners"

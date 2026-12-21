@@ -7,6 +7,7 @@ import argparse
 import gzip
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 
@@ -14,10 +15,67 @@ from bson import json_util
 from pymongo import MongoClient
 from sqlalchemy import select
 
-from .database import Artifact, DatasetStatus, Event, S3Object, Session, SessionRecord, db_session
+from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, S3Object, Season, Session, SessionRecord, Standing, db_session
 from .migrate_mongo import clean, verify_telemetry_coverage
 from .object_store import ObjectStore
 from .postgres_ingestion import parse_time
+
+
+def verify_reference(db, source) -> dict:
+    """Compare complete source reference collections with their target rows."""
+    mismatches, counts = [], {}
+    mappings = (
+        ("seasons", Season, lambda d: int(d.get("year", d.get("_id")))),
+        ("circuits", Circuit, lambda d: str(d.get("slug") or d.get("_id"))),
+        ("events", Event, lambda d: str(d.get("id") or d.get("_id"))),
+        ("drivers", Driver, lambda d: str(d.get("_id"))),
+        ("constructors", Constructor, lambda d: str(d.get("_id"))),
+        ("standings", Standing, lambda d: str(d.get("_id"))),
+    )
+    for name, model, key in mappings:
+        documents = list(source[name].find({}))
+        rows = list(db.scalars(select(model)))
+        source_ids = {key(document) for document in documents}
+        target_ids = {row.year if model is Season else row.id for row in rows}
+        counts[name] = {"source": len(documents), "target": len(rows)}
+        if len(source_ids) != len(documents):
+            mismatches.append({"dataset": name, "identity": "*", "reason": "source rows map to duplicate target identities"})
+        for ident in sorted(target_ids - source_ids, key=str):
+            mismatches.append({"dataset": name, "identity": str(ident), "reason": "unexpected target row"})
+        for document in documents:
+            ident = key(document)
+            row = db.get(model, ident)
+            if not row or row.payload != clean(document):
+                mismatches.append({"dataset": name, "identity": str(ident), "reason": "missing or different payload"})
+                continue
+            expected = {}
+            if model is Circuit:
+                expected = {"external_id": document.get("external_id"), "name": str(document.get("name") or ident), "country": document.get("country")}
+            elif model is Event:
+                expected = {"season": int(document["season"]), "round_number": int(document["round"]), "circuit_id": document.get("circuit_slug"), "name": str(document.get("name") or ident), "starts_at": parse_time(document.get("event_date"))}
+            elif model in (Driver, Constructor):
+                field = "driverId" if model is Driver else "constructorId"
+                expected = {"season": int(document["season"]), field.replace("Id", "_id"): str(document.get(field) or ident)}
+            elif model is Standing:
+                expected = {"season": int(document["season"]), "round_number": document.get("round"), "kind": str(document["kind"])}
+            if any(getattr(row, field) != value for field, value in expected.items()):
+                mismatches.append({"dataset": name, "identity": str(ident), "reason": "indexed columns differ"})
+    states = [state for state in source.dataset_status.find({}) if re.fullmatch(r"(?:all|\d{4}(?:-\d+)?)", str(state.get("subject", "")))]
+    target_states = [row for row in db.scalars(select(DatasetStatus)) if re.fullmatch(r"(?:all|\d{4}(?:-\d+)?)", row.subject)]
+    source_ids = {(str(state["subject"]), str(state["dataset"])) for state in states}
+    counts["reference_statuses"] = {"source": len(states), "target": len(target_states)}
+    if len(source_ids) != len(states):
+        mismatches.append({"dataset": "reference_statuses", "identity": "*", "reason": "source rows map to duplicate target identities"})
+    for row in target_states:
+        if (row.subject, row.dataset) not in source_ids:
+            mismatches.append({"dataset": "reference_statuses", "identity": f"{row.subject}:{row.dataset}", "reason": "unexpected target row"})
+    for state in states:
+        subject, dataset = str(state["subject"]), str(state["dataset"])
+        row = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == subject, DatasetStatus.dataset == dataset))
+        expected = {"availability": str(state.get("availability", "unavailable")), "source": str(state.get("source") or "unknown"), "checksum": state.get("checksum"), "unavailable_reason": state.get("unavailable_reason"), "last_synced_at": parse_time(state.get("last_synced_at"))}
+        if not row or any(getattr(row, field) != value for field, value in expected.items()):
+            mismatches.append({"dataset": "reference_statuses", "identity": f"{subject}:{dataset}", "reason": "missing or different status"})
+    return {"matched": not mismatches, "counts": counts, "mismatches": mismatches, "scope": "all reference collections and their statuses; excludes sessions, telemetry and operational archives"}
 
 
 def verify_weekend(db, source, store, event_id: str) -> dict:
@@ -142,6 +200,7 @@ def main():
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--event")
     selection.add_argument("--unscoped-artifacts", action="store_true")
+    selection.add_argument("--reference", action="store_true", help="Compare all reference data and statuses")
     parser.add_argument("--source-db", default=os.getenv("MONGO_SOURCE_DATABASE", "race_data"))
     args = parser.parse_args()
     uri = os.getenv("MONGO_SOURCE_URL")
@@ -149,8 +208,8 @@ def main():
         parser.error("MONGO_SOURCE_URL is required outside the repository")
     source = MongoClient(uri, tz_aware=True)[args.source_db]
     with db_session() as db:
-        store = ObjectStore()
-        result = verify_weekend(db, source, store, args.event) if args.event else verify_unscoped_artifacts(db, source, store)
+        store = None if args.reference else ObjectStore()
+        result = verify_reference(db, source) if args.reference else verify_weekend(db, source, store, args.event) if args.event else verify_unscoped_artifacts(db, source, store)
     print(json.dumps(result, default=str, indent=2))
     if not result["matched"] or (args.event and not result["complete_weekend"]):
         sys.exit(1)

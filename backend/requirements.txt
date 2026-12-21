@@ -4,10 +4,9 @@ SQLAlchemy>=2.0,<3
 psycopg[binary]>=3.2,<4
 alembic>=1.14,<2
 boto3>=1.35,<2
-# Temporary compatibility dependency for the source-side migration command and
-# legacy read-path modules. It is not used by the PostgreSQL deployment.
+# Still needed by the migration commands and by the current telemetry BSON codec.
+# Remove only after existing telemetry objects can be converted and verified.
 pymongo>=4.11,<5
-mongomock>=4.3,<5
 fastf1>=3.8,<3.9
 requests>=2.32,<3
 pandas>=2.2,<3
@@ -16,5 +15,3 @@ python-multipart==0.0.20
 pydantic-settings==2.10.1
 svg.path==7.0
 PyYAML==6.0.3
-pytest==8.4.1
-httpx==0.28.1

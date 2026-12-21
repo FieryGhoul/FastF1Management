@@ -60,6 +60,7 @@ python -m app.migrate_mongo --dry-run
 python -m app.migrate_mongo --pilot-event 2025-1
 python -m app.verify_migration --event 2025-1
 python -m app.migrate_mongo --verified-event 2025-1 --include-operational
+python -m app.verify_migration --reference
 ```
 
 `--dry-run` inventories collection counts and identifier relationships. The current pilot attempts all sessions in one event,
@@ -118,3 +119,10 @@ and counts. Run it against a quiescent or consistent source snapshot; changes
 while it runs can produce misleading comparisons. This check does not verify
 all operational collections, reference data, UI behavior, or upstream source
 completeness and cannot by itself approve cutover.
+
+After a full migration, `--reference` compares source and target seasons,
+circuits, events, drivers, constructors, standings and reference-level dataset
+statuses, including JSON payloads, indexed fields and unexpected target rows.
+Run it with imports stopped and a consistent source snapshot. It does not
+verify session records, operational archives, UI behavior or whether the
+source itself is complete.

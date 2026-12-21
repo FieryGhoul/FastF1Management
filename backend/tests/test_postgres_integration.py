@@ -39,11 +39,13 @@ def test_job_claim_and_expired_lease_recovery():
 
 
 def test_migration_retries_preserve_session_records():
-    from app.verify_migration import verify_weekend
+    from app.verify_migration import verify_reference, verify_weekend
     init_database()
     source = mongomock.MongoClient().race_data
     source.seasons.insert_one({"_id": 2098, "year": 2098})
     source.circuits.insert_one({"_id": "integration-circuit", "name": "Test"})
+    source.drivers.insert_one({"_id": "2098:test", "season": 2098, "driverId": "test"})
+    source.constructors.insert_one({"_id": "2098:team", "season": 2098, "constructorId": "team"})
     source.events.insert_one({"_id": "2098-1", "id": "2098-1", "season": 2098, "round": 1, "name": "Test", "circuit_slug": "integration-circuit", "event_date": "2098-03-01T14:00:00Z"})
     source.sessions.insert_one({"_id": "2098-1-R", "event_id": "2098-1", "season": 2098, "round": 1, "code": "R", "starts_at": "2098-03-01T14:00:00+00:00"})
     source.sessions.insert_one({"_id": "2098-1-Q", "event_id": "2098-1", "season": 2098, "round": 1, "code": "Q"})
@@ -73,6 +75,15 @@ def test_migration_retries_preserve_session_records():
             assert db.query(DatasetStatus).filter_by(subject="2098", dataset="calendar").one().availability == "available"
             from app.database import Event
             assert db.get(Event, "2098-1").starts_at.year == 2098
+            report = verify_reference(db, source)
+            ids = {"2098", "integration-circuit", "2098-1", "2098:test", "2098:team", "2098:latest:drivers", "2098:calendar"}
+            assert not [m for m in report["mismatches"] if m["identity"] in ids]
+            event_row = db.get(Event, "2098-1")
+            event_row.name = "tampered"
+            db.flush()
+            assert any(m["identity"] == "2098-1" and m["reason"] == "indexed columns differ" for m in verify_reference(db, source)["mismatches"])
+            event_row.name = "Test"
+            db.flush()
             with pytest.raises(ValueError, match="Telemetry coverage is incomplete"):
                 migrate_sessions(db, source, object(), "2098-1-R")
             report = verify_weekend(db, source, None, "2098-1")

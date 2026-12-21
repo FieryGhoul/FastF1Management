@@ -205,6 +205,7 @@ FastF1 does not provide supported raw real-time analysis. The Live interface rep
 
 ```powershell
 cd backend
+pip install -r requirements-test.txt
 pytest -q
 
 cd ..\frontend

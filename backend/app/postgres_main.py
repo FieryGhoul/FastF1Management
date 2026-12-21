@@ -8,12 +8,14 @@ from sqlalchemy import func, select, text
 
 from .config import get_settings
 from .database import IngestionJob, db_session
+from .metrics import RequestMetricsMiddleware
 from .postgres_read import router as read_router
 from .postgres_security import router as admin_router
 
 settings = get_settings()
 app = FastAPI(title=settings.app_name, version="3.0-preview", docs_url="/api/docs")
 app.add_middleware(CORSMiddleware, allow_origins=settings.frontend_origins, allow_credentials=True, allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "X-CSRF-Token"])
+app.add_middleware(RequestMetricsMiddleware)
 app.include_router(read_router)
 app.include_router(admin_router)
 

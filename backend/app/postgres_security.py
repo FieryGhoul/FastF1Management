@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session as DBSession
 
 from .config import get_settings
 from .database import AdminSession, AdminUser, Artifact, Circuit, DatasetStatus, IngestionJob, Season, queue_job, utcnow
+from .metrics import metrics
 from .postgres_read import get_postgres
 
 COOKIE_NAME = "race_admin_session"
@@ -135,6 +136,11 @@ def retry_job(job_id: str, auth=Depends(require_csrf), db: DBSession = Depends(g
 def jobs(auth=Depends(active_session), db: DBSession = Depends(get_postgres)):
     rows = db.scalars(select(IngestionJob).order_by(IngestionJob.created_at.desc()).limit(50))
     return {"data": [{"id": row.id, "kind": row.kind, "key": row.key, "status": row.status, "progress": row.progress, "error": row.error, "attempts": row.attempts, "updated_at": row.updated_at} for row in rows]}
+
+
+@router.get("/metrics")
+def request_metrics(auth=Depends(active_session)):
+    return metrics.snapshot()
 
 
 @router.get("/cache")

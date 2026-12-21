@@ -329,6 +329,7 @@ def test_postgres_admin_authentication_and_csrf():
                 login = client.post("/api/v1/admin/login", json={"username": "integration-admin", "password": "a-strong-local-password"})
                 assert login.status_code == 200 and "HttpOnly" in login.headers["set-cookie"]
                 assert client.get("/api/v1/admin/me").json()["username"] == "integration-admin"
+                assert "per-process" in client.get("/api/v1/admin/metrics").json()["scope"]
                 assert client.post("/api/v1/admin/sync", json={"kind": "season", "season": 2020}).status_code == 403
                 token = login.json()["csrf_token"]
                 queued = client.post("/api/v1/admin/sync", headers={"X-CSRF-Token": token}, json={"kind": "season", "season": 2020})
@@ -349,6 +350,9 @@ def test_postgres_admin_authentication_and_csrf():
 def test_postgres_api_starts_without_mongodb():
     from fastapi.testclient import TestClient
     from app.postgres_main import app
+    from app.metrics import metrics
     with TestClient(app) as client:
         assert client.get("/api/v1/health").json()["status"] == "ok"
         assert client.get("/api/v1/ready").json()["database"] == "postgresql"
+        assert client.get("/api/v1/admin/metrics").status_code == 401
+        assert metrics.snapshot()["routes"]["GET /api/v1/health"]["samples"] >= 1

@@ -88,6 +88,16 @@ class Constructor(Base, Timestamped):
     __table_args__ = (UniqueConstraint("season", "constructor_id", name="uq_constructors_season_constructor"),)
 
 
+class Standing(Base, Timestamped):
+    __tablename__ = "standings"
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    season: Mapped[int] = mapped_column(ForeignKey("seasons.year"), nullable=False)
+    round_number: Mapped[int | None] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    __table_args__ = (Index("ix_standings_season_kind_round", "season", "kind", "round_number"),)
+
+
 class SessionRecord(Base, Timestamped):
     """Generic low-volume result, lap, strategy, weather and control rows."""
     __tablename__ = "session_records"

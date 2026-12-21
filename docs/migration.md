@@ -6,6 +6,11 @@ It is intentionally credential-free in source control. Set
 `MONGO_SOURCE_URL` as a read-only source URI and `DATABASE_URL` outside Git.
 Set normal AWS credentials and `S3_BUCKET` when copying telemetry.
 
+For a new, empty PostgreSQL database, initialize the versioned schema with
+`python -m alembic upgrade head` from `backend`. The earlier experimental
+`create_all` databases have no revision history; do not stamp or upgrade one
+until its actual schema has been compared and a migration path prepared.
+
 ```powershell
 cd backend
 $env:MONGO_SOURCE_URL = 'mongodb+srv://readonly:...'

@@ -16,7 +16,7 @@ from bson import json_util
 from pymongo import MongoClient
 from sqlalchemy.dialects.postgresql import insert
 
-from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, IngestionJob, Season, Session, SessionRecord, db_session, init_database
+from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, Season, Session, SessionRecord, Standing, db_session, init_database
 from .object_store import ObjectStore
 
 
@@ -54,6 +54,9 @@ def migrate_reference(db, source) -> dict[str, int]:
         for doc in source[collection].find({}):
             ident = str(doc.get("_id")); values = {"id": ident, "season": int(doc["season"]), field.replace("Id", "_id"): str(doc.get(field) or ident), "payload": clean(doc)}
             upsert(db, model, values, ["id"]); counts[collection] = counts.get(collection, 0) + 1
+    for doc in source.standings.find({}):
+        upsert(db, Standing, {"id": str(doc["_id"]), "season": int(doc["season"]), "round_number": doc.get("round"), "kind": str(doc["kind"]), "payload": clean(doc)}, ["id"])
+        counts["standings"] = counts.get("standings", 0) + 1
     return counts
 
 
@@ -65,6 +68,16 @@ def migrate_sessions(db, source, store: ObjectStore | None, pilot_session: str |
     for doc in source.sessions.find(query):
         ident = str(doc.get("_id")); payload = clean(doc)
         upsert(db, Session, {"id": ident, "event_id": str(doc["event_id"]), "season": int(doc["season"]), "round_number": int(doc["round"]), "code": str(doc["code"]), "starts_at": doc.get("starts_at"), "payload": payload}, ["id"]); counts["sessions"] = counts.get("sessions", 0) + 1
+        for artifact in source.artifacts.find({"session_id": ident}):
+            upsert(db, Artifact, {"id": str(artifact["_id"]), "session_id": ident, "kind": str(artifact["kind"]), "payload": clean(artifact)}, ["id"])
+            counts["artifacts"] = counts.get("artifacts", 0) + 1
+        for state in source.dataset_status.find({"subject": ident}):
+            dataset = str(state["dataset"])
+            timestamp = state.get("last_synced_at")
+            if not isinstance(timestamp, datetime):
+                raise ValueError(f"Missing source timestamp for {ident}:{dataset}; refusing to invent freshness")
+            upsert(db, DatasetStatus, {"id": f"{ident}:{dataset}", "subject": ident, "dataset": dataset, "availability": str(state.get("availability", "unavailable")), "source": str(state.get("source") or "unknown"), "checksum": state.get("checksum"), "unavailable_reason": state.get("unavailable_reason"), "last_synced_at": timestamp}, ["id"])
+            counts["dataset_status"] = counts.get("dataset_status", 0) + 1
         for collection, kind, identity in (("results", "result", lambda d: str(d.get("DriverNumber") or d.get("Driver") or d.get("Position"))), ("laps", "lap", lambda d: f"{d.get('Driver')}:{d.get('LapNumber')}"), ("strategies", "strategy", lambda d: f"{d.get('Driver')}:{d.get('Stint')}"), ("weather_samples", "weather", lambda d: str(d.get("Time"))), ("race_control_messages", "race-control", lambda d: str(d.get("Time")))):
             for row in source[collection].find({"session_id": ident}):
                 data = clean(row); key = str(row.get("_id") or identity(row))

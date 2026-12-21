@@ -31,7 +31,10 @@ class ObjectStore:
         return row
 
     def read(self, row: S3Object) -> bytes:
-        return self.client.get_object(Bucket=row.bucket, Key=row.object_key)["Body"].read()
+        data = self.client.get_object(Bucket=row.bucket, Key=row.object_key)["Body"].read()
+        if len(data) != row.byte_size or hashlib.sha256(data).hexdigest() != row.sha256:
+            raise ValueError(f"Object integrity check failed for {row.object_key}")
+        return data
 
     def presigned_get_url(self, row: S3Object) -> str:
         return self.client.generate_presigned_url("get_object", Params={"Bucket": row.bucket, "Key": row.object_key}, ExpiresIn=self.expiry)

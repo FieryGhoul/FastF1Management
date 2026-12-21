@@ -3,7 +3,7 @@
 These endpoints never contact FastF1. The router is independently testable;
 the legacy API remains the default until all routes and workers are migrated.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -11,7 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session as DBSession
 
 from .contracts import driver_role, is_reserve_driver
-from .database import Circuit, Constructor, DatasetStatus, Driver, Event, Season, Standing, db_session
+from .contracts import artifact_key
+from .database import Artifact, Circuit, Constructor, DatasetStatus, Driver, Event, Season, Session, SessionRecord, Standing, db_session
 
 router = APIRouter(prefix="/api/v1")
 
@@ -135,3 +136,36 @@ def circuit_map(slug: str, db: DBSession = Depends(get_postgres)):
     if not payload.get("map_data"):
         return {"availability": "unavailable", "unavailable_reason": "No circuit outline has been imported.", "data": None, "source": "PostgreSQL"}
     return {"availability": "available", "data": payload["map_data"], "source": payload.get("map_source_attribution") or "FastF1 position data", "source_url": payload.get("map_source_url"), "reference_session": payload.get("map_reference_session")}
+
+
+@router.get("/sessions/{session_id}/{kind}")
+def session_artifact(session_id: str, kind: Literal["summary", "results", "laps", "strategy", "weather", "race-control", "track"], db: DBSession = Depends(get_postgres)):
+    session = db.get(Session, session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    now = datetime.now(timezone.utc)
+    starts = session.starts_at
+    if starts:
+        end = starts + timedelta(hours=4 if session.code == "R" else 2)
+        state = "scheduled" if now < starts else "in_progress" if now < end else "awaiting_data" if now < end + timedelta(minutes=90) else None
+        if state:
+            return {"availability": state, "unavailable_reason": "Detailed timing is available after the session.", "data": {"name": session.payload.get("name"), "date": starts.isoformat(), "event": session.payload.get("event_name"), "country": session.payload.get("country"), "location": session.payload.get("location"), "total_laps": None, "drivers": []}, "source": "PostgreSQL / FastF1 schedule", "updated_at": session.payload.get("synced_at")}
+    status = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == kind))
+    if status and status.availability != "available":
+        return {"availability": status.availability, "unavailable_reason": status.unavailable_reason, "data": [], "source": status.source, "updated_at": status.last_synced_at}
+    artifact = db.get(Artifact, artifact_key(session_id, kind, {}))
+    if artifact and isinstance(artifact.payload.get("payload"), dict):
+        return artifact.payload["payload"]
+    record_kind = {"results": "result", "laps": "lap", "strategy": "strategy", "weather": "weather", "race-control": "race-control"}.get(kind)
+    if record_kind:
+        records = list(db.scalars(select(SessionRecord).where(SessionRecord.session_id == session_id, SessionRecord.kind == record_kind).order_by(SessionRecord.position.asc().nullslast(), SessionRecord.identity)))
+        if records:
+            return {"availability": "available", "unavailable_reason": None, "data": [record.payload for record in records], "source": "PostgreSQL", "updated_at": status.last_synced_at if status else None}
+    if kind == "summary":
+        return {"availability": "available", "unavailable_reason": None, "data": {"name": session.payload.get("name"), "date": session.payload.get("starts_at"), "event": session.payload.get("event_name"), "country": session.payload.get("country"), "location": session.payload.get("location"), "total_laps": None, "drivers": []}, "source": "PostgreSQL calendar", "updated_at": session.payload.get("synced_at")}
+    if kind == "track":
+        event = db.get(Event, session.event_id)
+        circuit = db.get(Circuit, event.circuit_id) if event and event.circuit_id else None
+        if circuit and circuit.payload.get("map_data"):
+            return {"availability": "available", "unavailable_reason": None, "data": circuit.payload["map_data"], "source": "PostgreSQL circuit map"}
+    return {"availability": "awaiting_data", "unavailable_reason": "This dataset has not been imported yet.", "data": [], "source": "PostgreSQL"}

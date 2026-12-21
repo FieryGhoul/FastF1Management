@@ -76,6 +76,7 @@ def test_postgres_read_routes_use_imported_records():
     from sqlalchemy.orm import Session as DBSession
     from app.database import engine
     from app.postgres_read import get_postgres, router
+    from app.contracts import artifact_key
 
     init_database()
     source = mongomock.MongoClient().race_data
@@ -84,10 +85,14 @@ def test_postgres_read_routes_use_imported_records():
     source.events.insert_one({"_id": "2001-99", "id": "2001-99", "season": 2001, "round": 99, "name": "Test Grand Prix", "circuit_slug": "preview-track", "sessions": []})
     source.drivers.insert_one({"_id": "2001:preview", "season": 2001, "driverId": "preview", "driverCode": "TST"})
     source.constructors.insert_one({"_id": "2001:team", "season": 2001, "constructorId": "team", "constructorName": "Test Team"})
+    source.sessions.insert_one({"_id": "2001-99-R", "event_id": "2001-99", "season": 2001, "round": 99, "code": "R", "name": "Race"})
+    source.artifacts.insert_one({"_id": artifact_key("2001-99-R", "results", {}), "session_id": "2001-99-R", "kind": "results", "payload": {"availability": "available", "data": [{"Position": 1}]}})
+    source.dataset_status.insert_one({"subject": "2001-99-R", "dataset": "results", "availability": "available", "source": "test", "last_synced_at": utcnow()})
     source.standings.insert_one({"_id": "2001:latest:drivers", "season": 2001, "round": None, "kind": "drivers", "data": [{"position": 1}]})
     with DBSession(engine()) as db:
         try:
             migrate_reference(db, source)
+            migrate_sessions(db, source, None, "2001-99-R")
             app = FastAPI()
             app.include_router(router)
             app.dependency_overrides[get_postgres] = lambda: db
@@ -104,5 +109,11 @@ def test_postgres_read_routes_use_imported_records():
                 assert "map_data" not in client.get("/api/v1/circuits").json()["data"][0]
                 assert client.get("/api/v1/circuits/preview-track").json()["data"]["event_count"] == 1
                 assert client.get("/api/v1/circuits/preview-track/map").json()["data"]["points"][0]["X"] == 1
+                assert client.get("/api/v1/sessions/2001-99-R/results").json()["data"] == [{"Position": 1}]
+                assert client.get("/api/v1/sessions/2001-99-R/summary").json()["data"]["name"] == "Race"
+                status = db.query(DatasetStatus).filter_by(subject="2001-99-R", dataset="results").one()
+                status.availability = "awaiting_data"
+                db.flush()
+                assert client.get("/api/v1/sessions/2001-99-R/results").json()["data"] == []
         finally:
             db.rollback()

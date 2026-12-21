@@ -12,7 +12,7 @@ For a new, empty PostgreSQL database, initialize the versioned schema with
 until its actual schema has been compared and a migration path prepared.
 
 For local development only, `POSTGRES_READ_PREVIEW=true` switches the seasons,
-calendar, event, standings, driver, team and circuit read endpoints to PostgreSQL. The rest of the
+calendar, event, standings, driver, team, circuit and session artifact read endpoints to PostgreSQL. The rest of the
 application still requires MongoDB, and missing data is not yet queued for
 import by these preview endpoints. Do not enable this mode in production.
 

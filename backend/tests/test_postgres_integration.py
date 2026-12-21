@@ -287,12 +287,14 @@ def test_scheduler_waits_for_session_and_deduplicates_jobs():
                 Session(id="2197-1-R", event_id="2197-1", season=2197, round_number=1, code="R", starts_at=now - timedelta(hours=5), payload={}),
                 Session(id="2197-1-Q", event_id="2197-1", season=2197, round_number=1, code="Q", starts_at=now + timedelta(hours=1), payload={}),
             ])
+            db.add_all([Session(id=f"2197-1-T{index}", event_id="2197-1", season=2197, round_number=1, code=f"T{index}", starts_at=now - timedelta(hours=6 + index), payload={}) for index in range(10)])
             db.flush()
             schedule_once(db, now)
             schedule_once(db, now)
             assert db.query(IngestionJob).filter_by(key="session:2197-1-R").count() == 1
             assert db.query(IngestionJob).filter_by(key="session:2197-1-Q").count() == 0
             assert db.query(IngestionJob).filter_by(key="season:2197").count() == 1
+            assert db.query(IngestionJob).filter_by(kind="session", status="queued").count() == 5
         finally:
             db.rollback()
 

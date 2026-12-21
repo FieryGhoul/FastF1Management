@@ -2330,12 +2330,15 @@ export function AdminPage() {
         position: number;
         total: number;
         failures: number;
+        error?: string | null;
+        circuits_supported?: boolean;
         timing: {
           active: boolean;
           phase: string;
           subject?: string;
           position: number;
           total: number;
+          unit?: string;
           counts: Record<string, number>;
           failures: number;
           recent_sessions_per_hour: number | null;
@@ -2390,6 +2393,31 @@ export function AdminPage() {
         body: JSON.stringify(payload),
       });
       setMessage(`Queued ${result.job_id}`);
+      await jobs.refetch();
+      await archive.refetch();
+    } catch (err) {
+      setMessage((err as Error).message);
+    } finally {
+      setSyncing(false);
+    }
+  }
+  async function pauseArchive() {
+    setSyncing(true);
+    try {
+      await api("/admin/archive/pause", { method: "POST", headers: { "X-CSRF-Token": csrf } });
+      setMessage("Archive paused. Already queued jobs remain in the queue.");
+      await archive.refetch();
+    } catch (err) {
+      setMessage((err as Error).message);
+    } finally {
+      setSyncing(false);
+    }
+  }
+  async function retryJob(id: string) {
+    setSyncing(true);
+    try {
+      await api(`/admin/jobs/${encodeURIComponent(id)}/retry`, { method: "POST", headers: { "X-CSRF-Token": csrf } });
+      setMessage("Job queued for retry. Start the archive again after it succeeds.");
       await jobs.refetch();
     } catch (err) {
       setMessage((err as Error).message);
@@ -2447,21 +2475,22 @@ export function AdminPage() {
               <b>Sync current season</b>
               <span>Schedule and session index</span>
             </button>
-            <button disabled={syncing || archiveUnsupported} onClick={() => sync("circuits")}>
+            <button disabled={syncing || archiveUnsupported || archive.data?.circuits_supported === false} onClick={() => sync("circuits")}>
               <Map />
               <b>Sync circuits</b>
-              <span>{archiveUnsupported ? "Included in season sync" : "Jolpica identities and locations"}</span>
+              <span>{archiveUnsupported || archive.data?.circuits_supported === false ? "Included in season sync" : "Jolpica identities and locations"}</span>
             </button>
-            <button disabled={syncing || archiveUnsupported} onClick={() => sync("backfill")}>
+            <button disabled={syncing || archiveUnsupported || archive.data?.active} onClick={() => sync("backfill")}>
               <Database />
               <b>Queue historical index</b>
               <span>{archiveUnsupported ? "Not available in this version" : "Schedules, rosters and standings from 2000"}</span>
             </button>
-            <button disabled={syncing || archiveUnsupported} onClick={() => sync("full-backfill")}>
+            <button disabled={syncing || archiveUnsupported || archive.data?.active} onClick={() => sync("full-backfill")}>
               <Activity />
               <b>Queue full timing archive</b>
               <span>{archiveUnsupported ? "Not available in this version" : "2018+ laps, maps and per-lap telemetry"}</span>
             </button>
+            {archive.data?.active && <button disabled={syncing} onClick={pauseArchive}><Activity /><b>Pause archive</b><span>Queued jobs continue</span></button>}
             <button onClick={() => cache.refetch()}>
               <Gauge />
               <b>Cache health</b>
@@ -2483,11 +2512,12 @@ export function AdminPage() {
               {message}
             </div>
           )}
+          {archive.data?.error && <div className="operation-message" role="alert">{archive.data.error}</div>}
           <section className="section">
             <div className="section-title">
               <div>
                 <span>Stored data coverage</span>
-                <h2>Archive 2000–2026</h2>
+                <h2>Archive 2000–{currentYear}</h2>
               </div>
               <Status
                 kind={
@@ -2507,7 +2537,7 @@ export function AdminPage() {
               <div>
                 <span>Modern timing scan</span>
                 <strong>
-                  {timingPosition.toLocaleString()} / {timingTotal.toLocaleString()} sessions
+                  {timingPosition.toLocaleString()} / {timingTotal.toLocaleString()} {archive.data?.timing.unit ?? "sessions"}
                 </strong>
                 <small>
                   {archiveUnsupported ? "Archive progress is not available yet" : timingTotal ? `${timingProgress.toFixed(1)}%` : "Preparing index"}
@@ -2542,7 +2572,7 @@ export function AdminPage() {
               />
               <Metric
                 label="Seasons"
-                value={archiveUnsupported ? String(archive.data?.coverage.seasons ?? "—") : `${archive.data?.coverage.seasons ?? 0}/27`}
+                value={String(archive.data?.coverage.seasons ?? "—")}
               />
               <Metric
                 label="Circuit maps"
@@ -2607,6 +2637,12 @@ export function AdminPage() {
               ]}
               rows={jobs.data?.data ?? []}
             />
+            {(jobs.data?.data ?? []).filter((job) => job.status === "failed" && typeof job.id === "string").map((job) => (
+              <div className="operation-message" key={String(job.id)}>
+                <span>{String(job.key ?? job.id)}: {String(job.error ?? "Import failed")}</span>
+                <button disabled={syncing} onClick={() => retryJob(String(job.id))}>Retry</button>
+              </div>
+            ))}
           </section>
         </>
       )}

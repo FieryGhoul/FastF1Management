@@ -16,9 +16,8 @@ calendar, event, live state, standings, driver, team, circuit, session availabil
 application still requires MongoDB. Missing season data is queued in PostgreSQL;
 the experimental season/session/track/telemetry worker can be started with
 `python -m app.postgres_worker`; run `python -m app.postgres_scheduler` in a
-separate process to enqueue current-season refreshes. The scheduler does not
-yet handle historical backfill or automatic telemetry backfill. Do not enable this
-mode in production.
+separate process to enqueue current-season refreshes and operator-requested
+archive runs. Do not enable this mode in production.
 
 In the PostgreSQL preview, opening the telemetry tab for a completed 2018+
 session requests a background import if none exists. This includes practice,
@@ -46,8 +45,19 @@ loss but cannot detect every plausible partial upstream response.
 
 The experimental `uvicorn app.postgres_main:app` entry point uses PostgreSQL
 without connecting to MongoDB and includes PostgreSQL admin authentication and
-supported job operations. It is not production ready: historical backfill,
-independent circuit sync, and full archive reporting remain incomplete. After
+supported job operations. An authenticated operator can start a historical
+season index or a full timing archive from Operations. Runs retain their current
+year in PostgreSQL; the scheduler queues at most one new archive job and waits
+until existing import jobs finish. Full runs include past session summaries,
+race telemetry from 2018, and race track outlines where needed. Upcoming
+sessions are skipped, unavailable datasets remain explicitly unavailable, and
+a missing session time, missing circuit link or exhausted job stops the run for
+operator review. Pause stops new archive jobs but does not cancel jobs already
+queued or running. To continue, resolve and retry any failed job, then start the
+run again; already imported datasets are reused. Progress represents completed
+years, not a claim that upstream or source data is complete. Independent
+circuit catalog sync and full archive auditing remain incomplete. This workflow
+has been tested with local fixtures only, not a real historical archive. After
 running Alembic, a local test administrator can be initialized using
 `ADMIN_USERNAME` and an `ADMIN_PASSWORD` of at least 12 characters, then
 `python -m app.create_postgres_admin`. Never place those values in Git.

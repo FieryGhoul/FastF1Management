@@ -207,6 +207,20 @@ class JobAttempt(Base):
     metrics: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
 
 
+class ArchiveRun(Base, Timestamped):
+    __tablename__ = "archive_runs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    start_year: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_year: Mapped[int] = mapped_column(Integer, nullable=False)
+    current_year: Mapped[int] = mapped_column(Integer, nullable=False)
+    include_telemetry: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
+    phase: Mapped[str] = mapped_column(String(32), nullable=False, default="season")
+    subject: Mapped[str | None] = mapped_column(String(128))
+    error: Mapped[str | None] = mapped_column(Text)
+    __table_args__ = (Index("uq_archive_active", text("(true)"), unique=True, postgresql_where=text("status = 'running'")),)
+
+
 _engine = None
 _SessionLocal = None
 

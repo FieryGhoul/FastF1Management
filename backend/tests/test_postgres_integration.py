@@ -462,6 +462,84 @@ def test_on_demand_reads_do_not_recreate_exhausted_jobs():
             db.rollback()
 
 
+def test_archive_scheduler_checkpoints_and_stops_on_failure():
+    from sqlalchemy.orm import Session as DBSession
+    from app.database import ArchiveRun, engine
+    from app.postgres_archive import advance_archive
+    from app.postgres_ingestion import persist_season
+
+    init_database()
+    with DBSession(engine()) as db:
+        try:
+            db.execute(delete(ArchiveRun))
+            db.execute(delete(IngestionJob))
+            run = ArchiveRun(start_year=2193, end_year=2194, current_year=2193, include_telemetry=False, status="running", phase="season")
+            db.add(run)
+            db.flush()
+            assert advance_archive(db)
+            db.flush()
+            job = db.query(IngestionJob).filter_by(key="season:2193").one()
+            assert not advance_archive(db)  # waits rather than duplicating the job
+            job.status = "completed"
+            bundle = {"events": [{"id": "2193-1", "round": 1, "name": "Test", "sessions": []}], "drivers": [], "constructors": [], "circuits": [], "drivers_standings": [], "constructors_standings": []}
+            persist_season(db, 2193, bundle)
+            db.flush()
+            assert not advance_archive(db)
+            assert run.current_year == 2194 and run.status == "running"
+            assert advance_archive(db)
+            db.flush()
+            second = db.query(IngestionJob).filter_by(key="season:2194").one()
+            second.status = "failed"
+            db.flush()
+            assert not advance_archive(db)
+            assert run.status == "failed" and "season:2194" in run.error
+            assert db.query(IngestionJob).filter_by(key="season:2194").count() == 1
+        finally:
+            db.rollback()
+
+
+def test_full_archive_schedules_session_telemetry_and_track_in_order():
+    from sqlalchemy.orm import Session as DBSession
+    from app.database import ArchiveRun, Circuit, Event, engine
+    from app.postgres_archive import CORE, advance_archive
+    from app.postgres_ingestion import persist_season
+
+    init_database()
+    with DBSession(engine()) as db:
+        try:
+            db.execute(delete(ArchiveRun))
+            db.execute(delete(IngestionJob))
+            bundle = {"events": [{"id": "2192-1", "round": 1, "name": "Test", "sessions": [{"id": "2192-1-R", "code": "R", "starts_at": "2020-01-01T00:00:00Z"}]}], "drivers": [], "constructors": [], "circuits": [], "drivers_standings": [], "constructors_standings": []}
+            persist_season(db, 2192, bundle)
+            db.add(Circuit(id="archive-test", name="Test", payload={}))
+            db.flush()
+            db.get(Event, "2192-1").circuit_id = "archive-test"
+            run = ArchiveRun(start_year=2192, end_year=2192, current_year=2192, include_telemetry=True, status="running", phase="season")
+            db.add(run)
+            db.flush()
+            assert advance_archive(db)
+            db.flush()
+            job = db.query(IngestionJob).filter_by(key="session:2192-1-R").one()
+            job.status = "completed"
+            for dataset in CORE:
+                db.add(DatasetStatus(id=f"2192-1-R:{dataset}", subject="2192-1-R", dataset=dataset, availability="available", source="test"))
+            db.flush()
+            assert advance_archive(db)
+            db.flush()
+            db.query(IngestionJob).filter_by(key="telemetry:2192-1-R").one().status = "completed"
+            db.add(DatasetStatus(id="2192-1-R:telemetry", subject="2192-1-R", dataset="telemetry", availability="unavailable", source="test"))
+            db.flush()
+            assert advance_archive(db)
+            db.flush()
+            db.query(IngestionJob).filter_by(key="track:2192-1-R").one().status = "completed"
+            db.get(Circuit, "archive-test").payload = {"map_data": {"points": [{"X": 1}]}}
+            db.flush()
+            assert not advance_archive(db)
+            assert run.status == "completed"
+        finally:
+            db.rollback()
+
+
 def test_portraits_import_serves_stored_data_and_preserves_it_on_failure(monkeypatch):
     from fastapi.testclient import TestClient
     from app.database import Artifact
@@ -559,7 +637,14 @@ def test_postgres_admin_authentication_and_csrf():
                 assert client.get("/api/v1/admin/jobs").json()["data"][0]["id"] == queued.json()["job_id"]
                 assert client.get(f"/api/v1/admin/jobs/{queued.json()['job_id']}/attempts").json() == {"data": []}
                 assert client.get("/api/v1/admin/jobs/no-such-job/attempts").status_code == 404
-                assert client.get("/api/v1/admin/archive").json()["phase"] == "not_supported"
+                assert client.get("/api/v1/admin/archive").json()["phase"] == "idle"
+                started = client.post("/api/v1/admin/sync", headers={"X-CSRF-Token": token}, json={"kind": "backfill", "start": 2000, "end": 2001, "include_telemetry": False})
+                assert started.status_code == 200
+                assert client.get("/api/v1/admin/archive").json()["active"] is True
+                assert client.post("/api/v1/admin/sync", headers={"X-CSRF-Token": token}, json={"kind": "backfill", "start": 2000, "end": 2001}).status_code == 409
+                assert client.post("/api/v1/admin/archive/pause").status_code == 403
+                assert client.post("/api/v1/admin/archive/pause", headers={"X-CSRF-Token": token}).json()["status"] == "paused"
+                assert client.get("/api/v1/admin/archive").json()["active"] is False
                 assert client.post("/api/v1/admin/sync", headers={"X-CSRF-Token": token}, json={"kind": "backfill"}).status_code == 422
                 assert client.post("/api/v1/admin/logout").status_code == 403
                 assert client.post("/api/v1/admin/logout", headers={"X-CSRF-Token": login.json()["csrf_token"]}).status_code == 200

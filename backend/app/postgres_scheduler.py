@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 
 from .config import get_settings
 from .database import Artifact, Circuit, DatasetStatus, Event, IngestionJob, Session, db_session, queue_job, utcnow
+from .postgres_archive import advance_archive
 
 logger = logging.getLogger("postgres-scheduler")
 
@@ -59,6 +60,7 @@ def schedule_once(db, now=None):
                 counts["track"] += added
                 pending["track"] += added
                 track_events.add(session.event_id)
+    counts["archive"] = int(advance_archive(db, now))
     return counts
 
 

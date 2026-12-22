@@ -1,11 +1,15 @@
 import re
 import shutil
 import time
+import json
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import fastf1
 import numpy as np
@@ -184,6 +188,133 @@ class FastF1Adapter:
             self._loaded_sessions.popitem(last=False)
         return session
 
+    @staticmethod
+    def _openf1_rows(endpoint: str, **params: Any) -> list[dict[str, Any]]:
+        """Fetch a public OpenF1 collection with an explicit application identity."""
+        query = urlencode({key: value for key, value in params.items() if value is not None})
+        request = Request(
+            f"https://api.openf1.org/v1/{endpoint}?{query}",
+            headers={"User-Agent": "RaceData/1.0 (local telemetry archive)", "Accept": "application/json"},
+        )
+        with urlopen(request, timeout=120) as response:  # noqa: S310 - fixed OpenF1 API origin
+            payload = json.load(response)
+        if not isinstance(payload, list):
+            raise RuntimeError(f"OpenF1 {endpoint} returned an unexpected payload")
+        return [row for row in payload if isinstance(row, dict)]
+
+    @staticmethod
+    def _openf1_time(value: Any) -> float:
+        if not isinstance(value, str):
+            raise ValueError("OpenF1 record has no timestamp")
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+    def fastf1_telemetry_available(self, session_id: str) -> bool:
+        """Avoid a costly FastF1 extraction when its protected timing feed is unavailable."""
+        try:
+            session = self.load_session(session_id, telemetry=True)
+            return hasattr(session, "laps") and len(session.laps) > 0
+        except Exception:
+            return False
+
+    def iter_openf1_telemetry_laps(self, session_id: str) -> Iterator[dict[str, Any]]:
+        """Yield OpenF1 car telemetry for stored laps when FastF1 timing is unreachable.
+
+        OpenF1 retains historical car samples from 2023 onward.  It does not
+        publish FastF1's cumulative distance channel, so distance is computed
+        by integrating sampled speed within each individual lap.
+        """
+        year, _, code = self.parse_session_id(session_id)
+        if year < 2023:
+            raise RuntimeError("OpenF1 telemetry is available from the 2023 season onward")
+        from .database import Session, SessionRecord, db_session
+
+        with db_session() as db:
+            target = db.get(Session, session_id)
+            if target is None:
+                raise ValueError(f"Unknown session: {session_id}")
+            expected = [
+                dict(row.payload) for row in db.query(SessionRecord).filter(
+                    SessionRecord.session_id == session_id, SessionRecord.kind == "lap",
+                )
+            ]
+        if not expected:
+            raise RuntimeError("Stored timing laps are required before OpenF1 telemetry can be imported")
+        session_names = {
+            "FP1": "Practice 1", "FP2": "Practice 2", "FP3": "Practice 3",
+            "Q": "Qualifying", "SQ": "Sprint Qualifying", "SS": "Sprint Shootout",
+            "S": "Sprint", "R": "Race",
+        }
+        wanted_name = session_names.get(code)
+        candidates = self._openf1_rows("sessions", year=year)
+        country = str(target.payload.get("country") or "").casefold()
+        location = str(target.payload.get("location") or "").casefold()
+        matching = [
+            row for row in candidates
+            if row.get("session_name") == wanted_name
+            and (str(row.get("country_name") or "").casefold() == country
+                 or str(row.get("location") or "").casefold() == location)
+        ]
+        if not matching:
+            raise RuntimeError(f"OpenF1 has no matching {year} {wanted_name or code} session")
+        target_time = target.starts_at.timestamp() if target.starts_at else 0.0
+        source_session = min(matching, key=lambda row: abs(self._openf1_time(row["date_start"]) - target_time))
+        source_key = source_session.get("session_key")
+        if not isinstance(source_key, int):
+            raise RuntimeError("OpenF1 session has no session key")
+        drivers = self._openf1_rows("drivers", session_key=source_key)
+        driver_codes = {int(row["driver_number"]): str(row.get("name_acronym") or "") for row in drivers if row.get("driver_number") is not None}
+        lap_rows = self._openf1_rows("laps", session_key=source_key)
+        source_laps = {
+            (int(row["driver_number"]), int(row["lap_number"])): row
+            for row in lap_rows
+            if row.get("driver_number") is not None and row.get("lap_number") is not None
+            and row.get("date_start") and row.get("lap_duration") is not None
+        }
+        expected_rows = []
+        missing = []
+        for row in expected:
+            try:
+                number, lap = int(row["DriverNumber"]), int(float(row["LapNumber"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            driver = str(row.get("Driver") or driver_codes.get(number) or "")
+            source_lap = source_laps.get((number, lap))
+            if not driver or source_lap is None:
+                missing.append(f"{driver or number} lap {lap}")
+                continue
+            expected_rows.append((driver, number, lap, source_lap, row))
+        if missing:
+            raise RuntimeError("OpenF1 is missing stored timing laps: " + ", ".join(missing[:5]))
+        cars: dict[int, tuple[list[float], list[dict[str, Any]]]] = {}
+        for number in sorted({row[1] for row in expected_rows}):
+            samples = self._openf1_rows("car_data", session_key=source_key, driver_number=number)
+            stamped = sorted((self._openf1_time(sample.get("date")), sample) for sample in samples if sample.get("date"))
+            cars[number] = ([item[0] for item in stamped], [item[1] for item in stamped])
+        for driver, number, lap, source_lap, stored in expected_rows:
+            start = self._openf1_time(source_lap["date_start"])
+            end = start + float(source_lap["lap_duration"])
+            timestamps, samples = cars[number]
+            rows = samples[bisect_left(timestamps, start):bisect_right(timestamps, end)]
+            if not rows:
+                raise RuntimeError(f"OpenF1 has no car samples for {driver} lap {lap}")
+            points, distance, previous_time, previous_speed = [], 0.0, None, 0.0
+            for sample in rows:
+                now = self._openf1_time(sample["date"])
+                if previous_time is not None:
+                    distance += max(0.0, now - previous_time) * previous_speed / 3.6
+                speed = float(sample.get("speed") or 0.0)
+                points.append({
+                    "Time": now - start, "Distance": distance, "Speed": speed,
+                    "RPM": sample.get("rpm"), "Throttle": sample.get("throttle"),
+                    "Brake": bool(sample.get("brake")), "nGear": sample.get("n_gear"),
+                })
+                previous_time, previous_speed = now, speed
+            yield {
+                "session_id": session_id, "driver": driver, "driver_number": number,
+                "lap": lap, "lap_time": stored.get("LapTime"), "source": "OpenF1",
+                "car_points": points, "position_points": [{"Time": point["Time"], "Distance": point["Distance"]} for point in points],
+            }
+
     def session_bundle(self, session_id: str) -> dict[str, dict[str, Any]]:
         year, round_number, code = self.parse_session_id(session_id)
         if year < 2018:
@@ -192,7 +323,13 @@ class FastF1Adapter:
         kinds = [
             "summary", "results", "laps", "strategy", "weather", "race-control"
         ]
-        session = self.load_session(session_id, telemetry=False)
+        try:
+            session = self.load_session(session_id, telemetry=False)
+        except Exception:
+            # FastF1 is the preferred modern source. If it is temporarily
+            # unreachable, preserve every published low-volume row from the
+            # verified delayed dump instead of abandoning the archive.
+            return self._historical_bundle(year, round_number, code)
         handlers = {
             "summary": self._summary, "results": self._results, "laps": self._laps,
             "strategy": self._strategy, "weather": self._weather,
@@ -209,7 +346,21 @@ class FastF1Adapter:
                 }
             except Exception as exc:
                 bundle[kind] = self._unavailable(kind, exc, updated_at)
+        if any(bundle[kind]["availability"] != "available" for kind in kinds):
+            # A partial FastF1 load is not sufficient for a durable archive.
+            # The dump fallback deliberately records only the datasets it
+            # publishes, marking the rest unavailable with source attribution.
+            return self._historical_bundle(year, round_number, code)
         return bundle
+
+    def dump_session_bundle(self, session_id: str) -> dict[str, dict[str, Any]]:
+        """Return the verified delayed-dump representation for any season.
+
+        Archive replay uses this bounded local path when FastF1 is unavailable;
+        ordinary refreshes should continue through :meth:`session_bundle`.
+        """
+        year, round_number, code = self.parse_session_id(session_id)
+        return self._historical_bundle(year, round_number, code)
 
     def _historical_bundle(self, year: int, round_number: int, code: str) -> dict[str, dict[str, Any]]:
         """Serve pre-timing-era results through Jolpica without loading a FastF1 session."""
@@ -282,12 +433,16 @@ class FastF1Adapter:
                     "schema_version": HISTORICAL_DUMP_SCHEMA_VERSION,
                 }
             }
+            modern_fallback_reason = (
+                "This dataset requires a reachable FastF1 timing source; the delayed dump does not publish it."
+                if year >= 2018 else "Detailed timing data is available from 2018 onward."
+            )
             reasons = {
                 "results": "No historical classification is published for this session.",
                 "laps": "No historical lap timing is published for this session.",
                 "strategy": "Historical pit-stop timing is not published for this session.",
-                "weather": "Detailed timing data is available from 2018 onward.",
-                "race-control": "Detailed timing data is available from 2018 onward.",
+                "weather": modern_fallback_reason,
+                "race-control": modern_fallback_reason,
             }
             for kind, reason in reasons.items():
                 bundle[kind] = {

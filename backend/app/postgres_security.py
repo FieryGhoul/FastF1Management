@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session as DBSession
 
 from .config import get_settings
-from .database import AdminSession, AdminUser, ArchiveRun, Artifact, Circuit, DatasetStatus, IngestionJob, JobAttempt, Season, queue_job, utcnow
+from .database import AdminSession, AdminUser, ArchiveRun, Artifact, Circuit, DatasetStatus, IngestionJob, JobAttempt, Season, UpstreamCooldown, queue_job, utcnow
 from .metrics import metrics
 from .postgres_read import get_postgres
 
@@ -164,6 +164,12 @@ def jobs(auth=Depends(active_session), db: DBSession = Depends(get_postgres)):
 @router.get("/metrics")
 def request_metrics(auth=Depends(active_session)):
     return metrics.snapshot()
+
+
+@router.get("/cooldowns")
+def cooldowns(auth=Depends(active_session), db: DBSession = Depends(get_postgres)):
+    rows = db.scalars(select(UpstreamCooldown).where(UpstreamCooldown.until > utcnow()).order_by(UpstreamCooldown.until))
+    return {"data": [{"until": row.until, "reason": row.reason} for row in rows]}
 
 
 @router.get("/jobs/{job_id}/attempts")

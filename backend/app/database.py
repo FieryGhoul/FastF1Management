@@ -107,7 +107,9 @@ class SessionRecord(Base, Timestamped):
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     identity: Mapped[str] = mapped_column(String(128), nullable=False)
     position: Mapped[int | None] = mapped_column(Integer)
-    driver_code: Mapped[str | None] = mapped_column(String(16))
+    # Historical Jolpica driver identifiers include names longer than the
+    # modern three-letter codes.  Keep the durable source identifier intact.
+    driver_code: Mapped[str | None] = mapped_column(String(64))
     occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     payload: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     __table_args__ = (UniqueConstraint("session_id", "kind", "identity", name="uq_session_record_identity"), Index("ix_session_records_kind", "session_id", "kind", "position"))
@@ -165,17 +167,6 @@ class AdminSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
-class LegacyOperationalRecord(Base, Timestamped):
-    """Index for private source documents retained during migration."""
-    __tablename__ = "legacy_operational_records"
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    collection: Mapped[str] = mapped_column(String(64), nullable=False)
-    source_key: Mapped[str] = mapped_column(String(64), nullable=False)
-    object_id: Mapped[str] = mapped_column(ForeignKey("s3_objects.id"), nullable=False)
-    summary: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
-    __table_args__ = (UniqueConstraint("collection", "source_key", name="uq_legacy_operational_source"), Index("ix_legacy_operational_collection", "collection"))
-
-
 class IngestionJob(Base, Timestamped):
     __tablename__ = "ingestion_jobs"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -205,6 +196,14 @@ class JobAttempt(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     metrics: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+
+class UpstreamCooldown(Base):
+    __tablename__ = "upstream_cooldowns"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reason: Mapped[str] = mapped_column(String(128), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class ArchiveRun(Base, Timestamped):

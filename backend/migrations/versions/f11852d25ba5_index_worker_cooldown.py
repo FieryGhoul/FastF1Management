@@ -1,7 +1,7 @@
 """index worker cooldown
 
 Revision ID: f11852d25ba5
-Revises: 46f583c67e9a
+Revises: 39b190516e4d
 Create Date: 2026-12-21 20:47:57.645265
 """
 from typing import Sequence, Union
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 
 
 revision: str = 'f11852d25ba5'
-down_revision: Union[str, Sequence[str], None] = '46f583c67e9a'
+down_revision: Union[str, Sequence[str], None] = '39b190516e4d'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

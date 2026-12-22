@@ -1,5 +1,4 @@
 -r requirements.txt
-mongomock>=4.3,<5
 pytest==8.4.1
 httpx==0.28.1
 moto[server,s3]>=5,<6

@@ -8,7 +8,7 @@ from datetime import timedelta
 from sqlalchemy import func, select, text
 
 from .config import get_settings
-from .database import Artifact, IngestionJob, JobAttempt, claim_job, db_session, engine, recover_stale_jobs, utcnow
+from .database import ArchiveRun, Artifact, IngestionJob, JobAttempt, UpstreamCooldown, claim_job, db_session, engine, recover_stale_jobs, utcnow
 from .driver_portraits import get_official_driver_portraits
 from .fastf1_adapter import FastF1Adapter
 from .import_metrics import observe_import
@@ -18,10 +18,33 @@ logger = logging.getLogger("postgres-worker")
 LEASE = timedelta(minutes=15)
 WORKER_LOCK_ID = 725583928201
 MODERN_DATASETS = ("summary", "results", "laps", "strategy", "weather", "race-control")
+RATE_LIMIT_MIN_COOLDOWN_SECONDS = 15 * 60
+
+
+def record_rate_limit(db, metrics):
+    if not metrics.get("http_429"):
+        return
+    now = utcnow()
+    seconds = max(RATE_LIMIT_MIN_COOLDOWN_SECONDS, metrics.get("retry_after_seconds", 0))
+    deadline = now + timedelta(seconds=seconds)
+    cooldown = db.get(UpstreamCooldown, "http-429", with_for_update=True)
+    if cooldown is None:
+        db.add(UpstreamCooldown(id="http-429", until=deadline, reason="Observed HTTP 429 during ingestion", updated_at=now))
+    else:
+        cooldown.until = max(cooldown.until, deadline)
+        cooldown.reason, cooldown.updated_at = "Observed HTTP 429 during ingestion", now
 
 
 def validate_modern_session_bundle(bundle):
     """Do not publish FastF1 partial loads as permanent unavailability."""
+    if all(
+        dataset.get("source") == "Jolpica CSV database dump"
+        for dataset in bundle.values()
+    ):
+        # The delayed dump is an intentional resilience fallback. It supplies
+        # classifications, laps and pit stops where published, and explicitly
+        # reports unavailable FastF1-only datasets such as weather/control.
+        return
     missing = [kind for kind in MODERN_DATASETS if bundle.get(kind, {}).get("availability") != "available"]
     if missing:
         raise RuntimeError(f"Core session data is unavailable ({', '.join(missing)}); retrying instead of publishing a partial import")
@@ -65,7 +88,14 @@ def process_next(adapter, min_interval_seconds=0):
 def _process_next_locked(adapter, min_interval_seconds):
     with db_session() as db:
         recover_stale_jobs(db, kinds=("season", "session", "telemetry", "track", "portraits"))
-        if min_interval_seconds:
+        cooldown = db.get(UpstreamCooldown, "http-429")
+        if cooldown and cooldown.until > utcnow():
+            return False
+        # Archive work is intentionally exclusive and the adapter applies its
+        # own upstream pacing. Do not add the normal interactive-refresh gap
+        # between locally indexed historical jobs.
+        archive_active = db.scalar(select(ArchiveRun.id).where(ArchiveRun.status == "running").limit(1)) is not None
+        if min_interval_seconds and not archive_active:
             last = db.scalar(select(func.max(IngestionJob.updated_at)).where(IngestionJob.attempts > 0, IngestionJob.status.in_(("queued", "completed", "failed"))))
             if last and utcnow() < last + timedelta(seconds=min_interval_seconds):
                 return False
@@ -87,8 +117,16 @@ def _process_next_locked(adapter, min_interval_seconds):
         if kind == "season":
             bundle = fetch_season(adapter, int(payload["season"]))
         elif kind == "session":
-            bundle = adapter.session_bundle(payload["session_id"])
             year = int(payload["session_id"].split("-", 1)[0])
+            if year < 2018:
+                # The verified bulk dump carries complete published laps and
+                # pit stops; do not silently degrade archive runs to the
+                # paginated compatibility API.
+                adapter.prepare_historical_dump()
+            bundle = (
+                adapter.dump_session_bundle(payload["session_id"])
+                if archive_active else adapter.session_bundle(payload["session_id"])
+            )
             if year >= 2018:
                 validate_modern_session_bundle(bundle)
         elif kind == "track":
@@ -114,12 +152,14 @@ def _process_next_locked(adapter, min_interval_seconds):
                 result = {"portraits": len(bundle)}
             else:
                 result = publish_telemetry(db, payload["session_id"], bundle)
+            record_rate_limit(db, metrics)
             job.status, job.progress, job.error, job.lease_until, job.updated_at = "completed", 100, None, None, utcnow()
         attempt_status = "completed"
         logger.info(json.dumps({"event": "sync.completed", "job_id": job_id, "result": result}))
     except Exception as exc:
         with db_session() as db:
             job = db.get(IngestionJob, job_id, with_for_update=True)
+            record_rate_limit(db, metrics)
             if job and job.status == "running" and job.attempts == attempt:
                 job.status = "queued" if attempt < 3 else "failed"
                 job.scheduled_for = utcnow() + timedelta(minutes=2 ** attempt)
@@ -149,7 +189,16 @@ def main():
     adapter = FastF1Adapter(settings.fastf1_cache)
     while True:
         if not process_next(adapter, min_interval_seconds=settings.worker_min_job_interval_seconds):
-            time.sleep(max(1, settings.worker_poll_seconds))
+            # The archive scheduler can publish local dump work much faster
+            # than ordinary interactive refreshes. Do not add a one-second
+            # gap merely because the worker checked just before the next
+            # archive checkpoint was committed.
+            with db_session() as db:
+                archive_active = db.scalar(
+                    select(ArchiveRun.id).where(ArchiveRun.status == "running").limit(1)
+                ) is not None
+            delay = settings.archive_poll_seconds if archive_active else settings.worker_poll_seconds
+            time.sleep(max(0.1, delay))
 
 
 if __name__ == "__main__":

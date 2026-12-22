@@ -4,7 +4,7 @@ No production baseline or improvement has been measured yet. Do not use
 performance claims or resume bullets until both old and new deployments have
 been measured with the same dataset, environment, route mix and load.
 
-The experimental PostgreSQL API exposes `GET /api/v1/admin/metrics` to an
+The PostgreSQL API exposes `GET /api/v1/admin/metrics` to an
 authenticated administrator. It reports p50/p95 latency and response bytes
 for each route template, sample counts and HTTP 5xx counts. The measurements
 are bounded to the latest 1,000 requests per route in each API process and reset
@@ -57,12 +57,14 @@ the missing session information in this environment, but does not establish
 why access was denied or whether another environment will behave the same way.
 Later worker attempts record observed HTTP error status counts, without URLs,
 to assist diagnosis. Counts may include object-store calls as well as FastF1.
+The shared 429 cooldown is covered by a local simulated response and database
+test; no production rate-limit recovery time has been measured.
 
-The PostgreSQL preview reads the current driver portrait index from PostgreSQL;
+The PostgreSQL API reads the current driver portrait index from PostgreSQL;
 the scheduler queues a refresh roughly every six hours and the worker fetches
 it outside page requests. A failed refresh retains the previous index. The
-effect on first-request latency has not yet been measured against the legacy
-application.
+effect on first-request latency has not yet been measured against a cold
+portrait cache.
 
 On 2026-12-21, a local PostgreSQL 16 synthetic comparison loaded 5,000 lap
 metadata rows in one transaction and selected the fastest lap for one driver.

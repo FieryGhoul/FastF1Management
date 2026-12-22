@@ -4,9 +4,6 @@ SQLAlchemy>=2.0,<3
 psycopg[binary]>=3.2,<4
 alembic>=1.14,<2
 boto3>=1.35,<2
-# Still needed by the migration commands and by the current telemetry BSON codec.
-# Remove only after existing telemetry objects can be converted and verified.
-pymongo>=4.11,<5
 fastf1>=3.8,<3.9
 requests>=2.32,<3
 pandas>=2.2,<3

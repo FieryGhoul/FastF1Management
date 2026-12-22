@@ -5,7 +5,6 @@ import json
 from collections import Counter
 from datetime import datetime, timezone
 
-from bson import json_util
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
@@ -164,7 +163,19 @@ def stage_telemetry(adapter, session_id):
             raise ValueError("Telemetry requires a known session from 2018 onward")
     store = ObjectStore()
     staged, seen = [], set()
-    for source in adapter.iter_session_telemetry_laps(session_id):
+    # Formula 1's protected timing stream can be unavailable to FastF1 while
+    # OpenF1 remains able to provide its independently archived car samples.
+    # Choose before staging objects so a failed primary source never leaves a
+    # mixed telemetry import.
+    year = int(session_id.split("-", 1)[0])
+    # Prefer the independently archived OpenF1 stream where it is available.
+    # A FastF1 session can expose lap timing even when its car/position feeds
+    # have failed, which otherwise leads to a very slow empty extraction.
+    source_laps = (
+        adapter.iter_openf1_telemetry_laps(session_id)
+        if year >= 2023 else adapter.iter_session_telemetry_laps(session_id)
+    )
+    for source in source_laps:
         item = dict(source)
         driver, lap = str(item.get("driver") or ""), item.get("lap")
         if not driver or lap is None or (driver, lap) in seen:
@@ -178,10 +189,10 @@ def stage_telemetry(adapter, session_id):
             item[f"{stream}_points_encoding"] = TELEMETRY_POINTS_ENCODING
             item[f"{stream}_point_count"] = len(points)
         item.update(_id=f"{session_id}:{driver}:{lap}", session_id=session_id, schema_version=TELEMETRY_SCHEMA_VERSION, distance_normalized=True)
-        data = gzip.compress(json_util.dumps(item, sort_keys=True, separators=(",", ":")).encode(), mtime=0)
+        data = gzip.compress(json.dumps(clean(item), sort_keys=True, separators=(",", ":")).encode(), mtime=0)
         with db_session() as db:
             obj = store.put(db, namespace=f"telemetry/{session_id}", data=data, content_type="application/gzip", schema_version=TELEMETRY_SCHEMA_VERSION)
-            staged.append({"id": f"telemetry:{item['_id']}", "object_id": obj.id, "driver": driver, "lap": lap, "lap_time": clean(item.get("lap_time"))})
+            staged.append({"id": f"telemetry:{item['_id']}", "object_id": obj.id, "driver": driver, "lap": lap, "lap_time": clean(item.get("lap_time")), "source": item.get("source") or "FastF1"})
     return staged
 
 
@@ -199,5 +210,6 @@ def publish_telemetry(db, session_id, staged):
     db.execute(delete(Artifact).where(Artifact.session_id == session_id, Artifact.kind == "telemetry-lap"))
     for item in staged:
         upsert(db, Artifact, {"id": item["id"], "session_id": session_id, "kind": "telemetry-lap", "object_id": item["object_id"], "payload": {"driver": item["driver"], "lap": item["lap"], "lap_time": item["lap_time"]}})
-    upsert(db, DatasetStatus, {"id": f"{session_id}:telemetry", "subject": session_id, "dataset": "telemetry", "availability": "available" if staged else "unavailable", "source": "FastF1", "unavailable_reason": None if staged else "No telemetry laps were published for this session.", "last_synced_at": utcnow()})
+    sources = sorted({str(item.get("source") or "FastF1") for item in staged})
+    upsert(db, DatasetStatus, {"id": f"{session_id}:telemetry", "subject": session_id, "dataset": "telemetry", "availability": "available" if staged else "unavailable", "source": " / ".join(sources) if sources else "FastF1", "unavailable_reason": None if staged else "No telemetry laps were published for this session.", "last_synced_at": utcnow()})
     return {"telemetry_laps": len(staged)}

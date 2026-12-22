@@ -42,7 +42,7 @@ queue for the initial deployment.
 
 ## Backup and recovery
 
-The experimental backup utility uses PostgreSQL 16 `pg_dump` in custom format,
+The backup utility uses PostgreSQL 16 `pg_dump` in custom format,
 uploads to `<S3_PREFIX>/backups/postgres/` with S3 SSE-S3 encryption, and stores
 a SHA-256 digest in object metadata. It creates a temporary local dump, which
 is removed after upload; ensure the host disk is protected and has enough free

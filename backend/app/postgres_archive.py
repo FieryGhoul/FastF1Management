@@ -48,15 +48,41 @@ def advance_archive(db, now=None):
             end = session.starts_at + timedelta(hours=4 if session.code == "R" else 2, minutes=90)
             if now < end:
                 continue
-            states = {row.dataset: row.availability for row in db.scalars(select(DatasetStatus).where(DatasetStatus.subject == session.id))}
-            valid_states = ("available",) if year >= 2018 else ("available", "unavailable")
+            state_rows = list(db.scalars(select(DatasetStatus).where(DatasetStatus.subject == session.id)))
+            states = {row.dataset: row.availability for row in state_rows}
+            dump_fallback = year >= 2018 and any(
+                row.source == "Jolpica CSV database dump" for row in state_rows
+            )
+            if dump_fallback and session.code.upper() == "R":
+                # These race artifacts are FastF1-only. Record the fallback
+                # limitation instead of repeatedly attempting an unavailable
+                # upstream load or silently omitting their status.
+                for dataset, reason in (
+                    ("telemetry", "Telemetry requires a reachable FastF1 timing source."),
+                    ("track", "Track geometry requires a reachable FastF1 timing source."),
+                ):
+                    if not any(row.dataset == dataset for row in state_rows):
+                        db.add(DatasetStatus(
+                            id=f"{session.id}:{dataset}", subject=session.id,
+                            dataset=dataset, availability="unavailable",
+                            source="Jolpica CSV database dump",
+                            unavailable_reason=reason, last_synced_at=now,
+                        ))
+            valid_states = ("available", "unavailable") if year < 2018 or dump_fallback else ("available",)
             core_missing = any(states.get(name) not in valid_states for name in CORE)
-            if year >= 2018 and not core_missing:
+            if year < 2018:
+                results_state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session.id, DatasetStatus.dataset == "results"))
+                # A compatibility-API result is useful as a fallback, but an
+                # active archive must replay every historical session once the
+                # verified dump is available so published classifications and
+                # timing rows are not omitted.
+                core_missing = core_missing or results_state is None or results_state.source != "Jolpica CSV database dump"
+            if year >= 2018 and not core_missing and not dump_fallback:
                 present = set(db.scalars(select(SessionRecord.kind).where(SessionRecord.session_id == session.id, SessionRecord.kind.in_(("result", "lap"))).distinct()))
                 core_missing = not {"result", "lap"}.issubset(present)
             if core_missing:
                 return request("session", session.id, {"session_id": session.id})
-            if year >= 2018 and session.code.upper() == "R":
+            if year >= 2018 and session.code.upper() == "R" and not dump_fallback:
                 if states.get("telemetry") not in ("available", "unavailable"):
                     if states.get("laps") != "available":
                         run.status, run.error, run.updated_at = "failed", f"{session.id} has no available lap summaries to verify telemetry.", now

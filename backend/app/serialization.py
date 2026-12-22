@@ -1,3 +1,5 @@
+import base64
+import json
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 import math
 from typing import Any
@@ -5,7 +7,6 @@ import zlib
 
 import numpy as np
 import pandas as pd
-from bson import BSON, Binary
 
 
 def clean(value: Any) -> Any:
@@ -57,7 +58,7 @@ def records(frame: pd.DataFrame, columns: list[str] | None = None) -> list[dict[
     return [clean(row) for row in frame.to_dict(orient="records")]
 
 
-TELEMETRY_POINTS_ENCODING = "zlib+bson-v1"
+TELEMETRY_POINTS_ENCODING = "zlib+json-base64-v1"
 TELEMETRY_SCHEMA_VERSION = 4
 COMPACT_CAR_CHANNELS = ("Time", "Speed", "RPM", "Throttle", "Brake", "Gear")
 COMPACT_POSITION_CHANNELS = ("Time", "Distance")
@@ -111,10 +112,10 @@ def normalize_telemetry_distance(
     return normalized
 
 
-def compress_telemetry_points(points: list[dict[str, Any]]) -> Binary:
+def compress_telemetry_points(points: list[dict[str, Any]]) -> str:
     """Losslessly compact repeated telemetry fields before network/storage."""
-    payload = BSON.encode({"points": points})
-    return Binary(zlib.compress(payload, level=TELEMETRY_COMPRESSION_LEVEL))
+    payload = json.dumps({"points": points}, sort_keys=True, separators=(",", ":")).encode()
+    return base64.b64encode(zlib.compress(payload, level=TELEMETRY_COMPRESSION_LEVEL)).decode("ascii")
 
 
 def telemetry_points(
@@ -129,8 +130,8 @@ def telemetry_points(
     if not payload or document.get(f"{prefix}points_encoding") != TELEMETRY_POINTS_ENCODING:
         return []
     try:
-        decoded = BSON(bytes(zlib.decompress(bytes(payload)))).decode()
-    except (TypeError, ValueError, zlib.error):
+        decoded = json.loads(zlib.decompress(base64.b64decode(payload)))
+    except (TypeError, ValueError, UnicodeDecodeError, zlib.error):
         return []
     return decoded.get("points", [])
 

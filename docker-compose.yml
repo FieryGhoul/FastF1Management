@@ -1,33 +1,89 @@
 services:
-  mongo:
-    image: mongo:8.0
+  postgres:
+    image: postgres:16
     environment:
-      MONGO_INITDB_ROOT_USERNAME: race
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:-race-local}
-      MONGO_INITDB_DATABASE: race_data
+      POSTGRES_USER: race
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-race-local}
+      POSTGRES_DB: race_data
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      test: ["CMD-SHELL", "pg_isready -U race -d race_data"]
       interval: 5s
       timeout: 5s
       retries: 20
     volumes:
-      - mongo_data:/data/db
+      - postgres_data:/var/lib/postgresql/data
+
+  pgadmin:
+    image: dpage/pgadmin4:9
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-local@example.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-change-me-pgadmin}
+    ports:
+      - "127.0.0.1:5050:80"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+
+  object-store:
+    image: zenko/cloudserver@sha256:b53e57829cf7df357323e60a19c9f98d2218f1b7ccb1d7cea5761a5a227a9ee3
+    environment:
+      S3DATA: file
+      S3METADATA: file
+      S3DATAPATH: /data
+      S3METADATAPATH: /metadata
+      SCALITY_ACCESS_KEY_ID: local-test
+      SCALITY_SECRET_ACCESS_KEY: local-test
+      ENDPOINT: object-store
+    volumes:
+      - object_data:/data
+      - object_metadata:/metadata
+
+  migrate:
+    build: ./backend
+    command: python -m alembic upgrade head
+    environment: &backend-env
+      DATABASE_URL: postgresql+psycopg://race:${POSTGRES_PASSWORD:-race-local}@postgres:5432/race_data
+      S3_ENDPOINT_URL: http://object-store:8000
+      S3_REGION: us-east-1
+      S3_BUCKET: race-data-local
+      AWS_ACCESS_KEY_ID: local-test
+      AWS_SECRET_ACCESS_KEY: local-test
+      FASTF1_CACHE: /cache/fastf1
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-me-local-admin}
+      COOKIE_SECURE: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  object-init:
+    build: ./backend
+    command: python -m app.init_local_bucket
+    environment: *backend-env
+    depends_on:
+      object-store:
+        condition: service_started
+
+  admin-init:
+    build: ./backend
+    command: python -m app.create_postgres_admin
+    environment: *backend-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
   api:
     build: ./backend
-    environment: &backend-env
-      MONGODB_URL: mongodb://race:${MONGO_PASSWORD:-race-local}@mongo:27017/race_data?authSource=admin
-      MONGODB_DATABASE: race_data
-      FASTF1_CACHE: /cache/fastf1
-      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-me}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
-      HISTORICAL_BACKFILL_ENABLED: ${HISTORICAL_BACKFILL_ENABLED:-false}
-      HISTORICAL_BACKFILL_START: ${HISTORICAL_BACKFILL_START:-1950}
-      TELEMETRY_BACKFILL_ENABLED: ${TELEMETRY_BACKFILL_ENABLED:-false}
+    environment: *backend-env
     depends_on:
-      mongo:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      object-init:
+        condition: service_completed_successfully
+      admin-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/ready')"]
       interval: 10s
@@ -36,67 +92,23 @@ services:
     volumes:
       - fastf1_cache:/cache
 
-  archive:
-    build: ./backend
-    command:
-      - python
-      - -m
-      - app.backfill
-      - --start
-      - ${HISTORICAL_BACKFILL_START:-2000}
-      - --end
-      - "2026"
-      - --until-complete
-    environment: *backend-env
-    depends_on:
-      mongo:
-        condition: service_healthy
-    volumes:
-      - fastf1_cache:/cache
-
-  timing:
-    build: ./backend
-    command:
-      - python
-      - -m
-      - app.timing_backfill
-      - --start
-      - "2018"
-      - --end
-      - "2026"
-      - --until-complete
-    environment: *backend-env
-    depends_on:
-      mongo:
-        condition: service_healthy
-    volumes:
-      - fastf1_cache:/cache
-
   worker:
     build: ./backend
-    command: python -m app.worker
+    command: python -m app.postgres_worker
     environment: *backend-env
     depends_on:
-      mongo:
+      api:
         condition: service_healthy
-      archive:
-        condition: service_completed_successfully
-      timing:
-        condition: service_completed_successfully
     volumes:
       - fastf1_cache:/cache
 
   scheduler:
     build: ./backend
-    command: python -m app.scheduler
+    command: python -m app.postgres_scheduler
     environment: *backend-env
     depends_on:
-      mongo:
+      api:
         condition: service_healthy
-      archive:
-        condition: service_completed_successfully
-      timing:
-        condition: service_completed_successfully
 
   web:
     build: ./frontend
@@ -111,5 +123,8 @@ services:
         condition: service_healthy
 
 volumes:
-  mongo_data:
+  postgres_data:
   fastf1_cache:
+  object_data:
+  object_metadata:
+  pgadmin_data:

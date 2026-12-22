@@ -44,6 +44,12 @@ export type Circuit = {
   corner_count?: number;
   direction?: string;
   source_url?: string;
+  image_url?: string;
+  image_source_url?: string;
+  image_source_attribution?: string;
+  track_svg_url?: string;
+  track_svg_source_url?: string;
+  track_svg_attribution?: string;
   event_count?: number;
   session_count?: number;
   events?: RaceEvent[];

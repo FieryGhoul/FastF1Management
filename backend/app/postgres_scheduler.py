@@ -7,7 +7,7 @@ from datetime import timedelta
 from sqlalchemy import func, select
 
 from .config import get_settings
-from .database import Artifact, Circuit, DatasetStatus, Event, IngestionJob, Session, SessionRecord, db_session, queue_job, utcnow
+from .database import ArchiveRun, Artifact, Circuit, DatasetStatus, Event, IngestionJob, Session, SessionRecord, db_session, queue_job, utcnow
 from .postgres_archive import CORE, advance_archive
 
 logger = logging.getLogger("postgres-scheduler")
@@ -40,6 +40,14 @@ def schedule_once(db, now=None):
     pending = {kind: db.scalar(select(func.count()).select_from(IngestionJob).where(IngestionJob.kind == kind, IngestionJob.status.in_(("queued", "running")))) or 0 for kind in ("session", "track")}
     if needs_refresh(calendar, now, timedelta(minutes=5) if near_event else timedelta(hours=6)):
         counts["season"] += int(queue_unless_failed(db, "season", f"season:{now.year}", {"season": now.year}))
+    # An operator-requested archive is intentionally exclusive. Without this
+    # gate, routine current-season jobs can continually outrank archive work
+    # when an upstream session endpoint is delayed or unavailable.
+    archive_active = db.scalar(select(ArchiveRun.id).where(ArchiveRun.status == "running").limit(1)) is not None
+    if archive_active:
+        counts["archive_active"] = 1
+        counts["archive"] = int(advance_archive(db, now))
+        return counts
     track_events = set()
     for session in sessions:
         end = session.starts_at + timedelta(hours=4 if session.code == "R" else 2)
@@ -74,14 +82,20 @@ def schedule_once(db, now=None):
 def main():
     logging.basicConfig(level=logging.INFO)
     while True:
+        delay = get_settings().scheduler_poll_seconds
         try:
             with db_session() as db:
                 counts = schedule_once(db)
-            if any(counts.values()):
+            if counts.get("archive_active"):
+                delay = get_settings().archive_poll_seconds
+            # Archive advancement can deliberately run several times per
+            # second. Avoid turning that high-throughput local replay into
+            # noisy container logs; routine scheduling remains observable.
+            if any(value for key, value in counts.items() if key not in {"archive_active", "archive"}):
                 logger.info(json.dumps({"event": "scheduler.queued", **counts}))
         except Exception:
             logger.exception("PostgreSQL scheduler cycle failed")
-        time.sleep(get_settings().scheduler_poll_seconds)
+        time.sleep(max(0.1, delay))
 
 
 if __name__ == "__main__":

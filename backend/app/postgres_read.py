@@ -4,12 +4,12 @@ These endpoints never contact FastF1. The router is independently testable;
 the legacy API remains the default until all routes and workers are migrated.
 """
 import gzip
+import json
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import numpy as np
-from bson import json_util
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import Numeric, case, cast, func, select
 from sqlalchemy.orm import Session as DBSession
@@ -251,7 +251,10 @@ def telemetry(session_id: str, drivers: str = "", laps: str = Query("fastest", m
     state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == "telemetry"))
     if state is None or state.availability != "available":
         job = None
-        if state is None:
+        # An earlier FastF1-only archive may have recorded this as unavailable.
+        # Re-queue it when a caller asks: the worker can now use OpenF1 for
+        # eligible historical sessions, while queue_job deduplicates requests.
+        if state is None or state.availability == "unavailable":
             lap_state = db.scalar(select(DatasetStatus).where(DatasetStatus.subject == session_id, DatasetStatus.dataset == "laps"))
             kind = "telemetry" if lap_state and lap_state.availability == "available" else "session"
             job = queue_on_demand(db, kind, f"{kind}:{session_id}", {"session_id": session_id}, priority=200)
@@ -284,7 +287,7 @@ def telemetry(session_id: str, drivers: str = "", laps: str = Query("fastest", m
             raise HTTPException(503, "Telemetry object metadata is missing")
         if store is None:
             store = ObjectStore()
-        document = json_util.loads(gzip.decompress(store.read(obj)))
+        document = json.loads(gzip.decompress(store.read(obj)))
         points = merged_telemetry_points(document) if stream == "merged" else telemetry_points(document, stream)
         for point in points:
             available.update(point.keys())
@@ -304,7 +307,8 @@ def telemetry(session_id: str, drivers: str = "", laps: str = Query("fastest", m
     returned = sorted(available) if all_channels else [channel for channel in selected_channels if channel in available]
     if stream == "merged" and len(traces) == 2:
         returned.append("Delta")
-    return {"availability": "available", "unavailable_reason": None, "data": {"stream": stream, "channels": returned, "available_channels": sorted(available), "traces": traces}, "source": "PostgreSQL / S3", "updated_at": state.last_synced_at}
+    source = " / ".join(part for part in (state.source, "PostgreSQL", "S3") if part)
+    return {"availability": "available", "unavailable_reason": None, "data": {"stream": stream, "channels": returned, "available_channels": sorted(available), "traces": traces}, "source": source, "updated_at": state.last_synced_at}
 
 
 @router.get("/sessions/{session_id}/{kind}")

@@ -319,6 +319,11 @@ p {
 .hero-track .track-map {
   display: block;
 }
+.hero-circuit-image {
+  height: 340px;
+  padding: 28px;
+  border: 1px solid var(--line);
+}
 .hero-track-details {
   border: 1px solid var(--line);
   border-top: 0;
@@ -927,6 +932,36 @@ p {
 .circuit-map-mini {
   height: 130px;
 }
+.circuit-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: color-mix(in srgb, var(--soft) 75%, var(--panel));
+}
+.circuit-image-detail {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--soft) 70%, var(--panel));
+}
+.circuit-image-detail img {
+  display: block;
+  width: 100%;
+  max-height: 460px;
+  object-fit: contain;
+}
+.circuit-image-detail small {
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.event-circuit-image {
+  min-height: 300px;
+}
 .circuit-map-mini .track-placeholder {
   min-height: 0;
   border: 0;
@@ -945,6 +980,42 @@ p {
   display: grid;
   grid-template-columns: 1.1fr 0.9fr;
   gap: 30px;
+}
+.circuit-history-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid var(--line);
+  border-left: 1px solid var(--line);
+}
+.circuit-history-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto 18px;
+  align-items: center;
+  gap: 14px;
+  min-height: 68px;
+  padding: 14px 18px;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  transition: background 160ms ease, color 160ms ease;
+}
+.circuit-history-row:hover {
+  background: var(--soft);
+  color: var(--accent-ink);
+}
+.circuit-history-row strong {
+  font: italic 700 30px "Barlow Condensed Variable";
+  line-height: 1;
+}
+.circuit-history-row span,
+.circuit-history-row time {
+  color: var(--muted);
+  font-size: 12px;
+}
+.circuit-history-row time {
+  text-align: right;
+}
+.circuit-history-row svg {
+  width: 16px;
 }
 .circuit-map-link {
   display: flex;
@@ -1414,6 +1485,20 @@ footer {
   }
 }
 @media (max-width: 680px) {
+  .circuit-history-list {
+    grid-template-columns: 1fr;
+  }
+  .circuit-history-row {
+    grid-template-columns: auto 1fr 18px;
+  }
+  .circuit-history-row time {
+    grid-column: 2;
+    text-align: left;
+  }
+  .circuit-history-row svg {
+    grid-column: 3;
+    grid-row: 1 / span 2;
+  }
   .site-header {
     height: auto;
     min-height: 62px;

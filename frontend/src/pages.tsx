@@ -158,19 +158,27 @@ export function HomePage() {
           </div>
         </div>
         <div className="hero-track">
-          <TrackMap
-            label={next?.location ?? "NEXT CIRCUIT"}
-            points={homeMapData?.points}
-            corners={homeMapData?.corners}
-            rotation={homeMapData?.rotation}
-            emptyMessage={
-              circuits.error || homeMap.error
-                ? "The circuit service did not respond. Refresh to retry."
-                : circuits.isFetching || homeMap.isFetching
-                  ? "Loading the stored FastF1 circuit outline."
-                  : "No stored outline is available for this circuit yet."
-            }
-          />
+          {homeMapData?.points ? (
+            <TrackMap
+              label={next?.location ?? "NEXT CIRCUIT"}
+              points={homeMapData.points}
+              corners={homeMapData.corners}
+              rotation={homeMapData.rotation}
+            />
+          ) : nextCircuit?.track_svg_url ? (
+            <img className="circuit-image hero-circuit-image" src={nextCircuit.track_svg_url} alt={`${nextCircuit.name} track layout`} />
+          ) : (
+            <TrackMap
+              label={next?.location ?? "NEXT CIRCUIT"}
+              emptyMessage={
+                circuits.error || homeMap.error
+                  ? "The circuit service did not respond. Refresh to retry."
+                  : circuits.isFetching || homeMap.isFetching
+                    ? "Loading the stored circuit outline."
+                    : "No stored outline is available for this circuit yet."
+              }
+            />
+          )}
           {next && nextCircuit && (
             <div className="hero-track-details">
               <div className="hero-track-heading">
@@ -466,7 +474,13 @@ export function EventPage() {
     queryFn: () => api<any>(`/circuits/${event!.circuit_slug}/map`),
     enabled: Boolean(event?.circuit_slug),
   });
+  const eventCircuit = useQuery({
+    queryKey: ["circuit", event?.circuit_slug],
+    queryFn: () => api<ApiEnvelope<Circuit>>(`/circuits/${event!.circuit_slug}`),
+    enabled: Boolean(event?.circuit_slug),
+  });
   const eventMapData = eventMap.data?.data;
+  const eventCircuitData = eventCircuit.data?.data;
   if (query.error)
     return (
       <div className="page">
@@ -487,19 +501,29 @@ export function EventPage() {
           />
           <div className="event-detail">
             <div>
-              <TrackMap
-                label={event.location}
-                points={eventMapData?.points}
-                corners={eventMapData?.corners}
-                rotation={eventMapData?.rotation}
-                emptyMessage={
-                  eventMap.error
-                    ? "The stored circuit outline could not be loaded."
-                    : eventMap.isFetching
-                      ? "Loading the stored circuit outline."
-                      : "No canonical circuit map is linked to this event."
-                }
-              />
+              {eventMapData?.points ? (
+                <TrackMap
+                  label={event.location}
+                  points={eventMapData.points}
+                  corners={eventMapData.corners}
+                  rotation={eventMapData.rotation}
+                />
+              ) : eventCircuitData?.track_svg_url ? (
+                <a className="circuit-image-detail event-circuit-image" href={eventCircuitData.track_svg_source_url ?? eventCircuitData.source_url} target="_blank" rel="noreferrer" title={eventCircuitData.track_svg_attribution}>
+                  <img src={eventCircuitData.track_svg_url} alt={`${eventCircuitData.name} track layout`} />
+                </a>
+              ) : (
+                <TrackMap
+                  label={event.location}
+                  emptyMessage={
+                    eventMap.error
+                      ? "The stored circuit outline could not be loaded."
+                      : eventMap.isFetching || eventCircuit.isFetching
+                        ? "Loading the stored circuit outline."
+                        : "No verified circuit layout is linked to this event."
+                  }
+                />
+              )}
               {event.circuit_slug && (
                 <Link
                   className="circuit-map-link"
@@ -1072,7 +1096,7 @@ export function CircuitsPage() {
       <PageHeader
         eyebrow="Track atlas"
         title="Circuits"
-        copy="Circuit facts from curated MongoDB metadata, joined with FastF1 event and track information."
+        copy="Circuit facts from curated PostgreSQL metadata, joined with FastF1 event and track information."
       />
       <label className="search">
         <Search />
@@ -1089,11 +1113,20 @@ export function CircuitsPage() {
           {rows.map((c) => (
             <Link to={`/circuits/${c.slug}`} key={c.slug}>
               <div className="circuit-map-mini">
-                <TrackMap
-                  label={c.name}
-                  points={c.map_data?.points}
-                  rotation={c.map_data?.rotation}
-                />
+                {c.track_svg_url ? (
+                  <img
+                    className="circuit-image"
+                    src={c.track_svg_url}
+                    alt={`${c.name} track layout`}
+                    loading="lazy"
+                  />
+                ) : (
+                  <TrackMap
+                    label={c.name}
+                    points={c.map_data?.points}
+                    rotation={c.map_data?.rotation}
+                  />
+                )}
               </div>
               <span>{c.country}</span>
               <h2>{c.name}</h2>
@@ -1145,20 +1178,26 @@ export function CircuitDetailPage() {
       date: localDate(session.starts_at),
     })),
   );
-  const circuitMetadata = c
-    ? [
-        Object.fromEntries(
-          Object.entries(c as unknown as Record<string, unknown>).filter(
-            ([key]) => !["map_data", "events"].includes(key),
-          ),
-        ),
-      ]
-    : [];
+  const circuitHistory = circuitEvents.map((event) => {
+    const race = event.sessions.find((session) => session.code === "R") ?? event.sessions.at(-1);
+    return {
+      id: event.id,
+      season: event.season,
+      round: event.round,
+      date: localDate(race?.starts_at),
+      eventPath: `/events/${event.season}/${event.round}`,
+    };
+  });
   const mapCornerCount = new Set(
     (mapData?.corners ?? [])
       .map((corner: { Number?: number }) => corner.Number)
       .filter((number: number | undefined) => number != null),
   ).size || c?.corner_count || 0;
+  const hasMarkerData = Boolean(
+    mapData?.corners?.length ||
+      mapData?.marshal_lights?.length ||
+      mapData?.marshal_sectors?.length,
+  );
   if (query.error)
     return (
       <div className="page">
@@ -1177,11 +1216,9 @@ export function CircuitDetailPage() {
           <Tabs
             tabs={[
               "Overview",
-              "Track Map",
-              "Corners & Marshal Points",
+              ...(hasMarkerData ? ["Corners & Marshal Points"] : []),
               "History",
               "Sessions",
-              "Metadata",
             ]}
             active={tab}
             onChange={setTab}
@@ -1190,44 +1227,31 @@ export function CircuitDetailPage() {
             {tab === "Overview" && (
               <>
                 <div className="metric-grid">
-                  <Metric
-                    label="Length"
-                    value={c.length_km ? `${c.length_km} km` : "—"}
-                  />
-                  <Metric label="Turns" value={c.corner_count ?? "—"} />
-                  <Metric
-                    label="First Grand Prix"
-                    value={c.first_grand_prix ?? "—"}
-                  />
-                  <Metric label="Direction" value={c.direction ?? "—"} />
+                  <Metric label="Country" value={c.country} />
+                  <Metric label="Location" value={c.locality ?? "Not published"} />
+                  <Metric label="Grands Prix" value={c.event_count ?? circuitEvents.length} />
+                  <Metric label="Stored sessions" value={c.session_count ?? circuitSessions.length} />
                 </div>
-                <TrackMap
-                  label={c.name}
-                  points={mapData?.points}
-                  corners={mapData?.corners}
-                  rotation={mapData?.rotation}
-                  emptyMessage={
-                    mapQuery.error
-                      ? "The stored outline could not be loaded."
-                      : "Loading the stored FastF1 circuit outline."
-                  }
-                />
+                {mapData?.points ? (
+                  <TrackMap
+                    label={c.name}
+                    points={mapData.points}
+                    corners={mapData.corners}
+                    rotation={mapData.rotation}
+                  />
+                ) : c.track_svg_url ? (
+                  <a className="circuit-image-detail" href={c.track_svg_source_url ?? c.source_url} target="_blank" rel="noreferrer" title={c.track_svg_attribution}>
+                    <img src={c.track_svg_url} alt={`${c.name} track layout`} />
+                  </a>
+                ) : (
+                  <TrackMap
+                    label={c.name}
+                    emptyMessage={mapQuery.error ? "The stored outline could not be loaded." : "Loading the stored circuit outline."}
+                  />
+                )}
               </>
             )}
-            {tab === "Track Map" && (
-              <TrackMap
-                label={c.name}
-                points={mapData?.points}
-                corners={mapData?.corners}
-                rotation={mapData?.rotation}
-                emptyMessage={
-                  mapQuery.error
-                    ? "The stored outline could not be loaded."
-                    : "Loading the stored FastF1 circuit outline."
-                }
-              />
-            )}{" "}
-            {tab === "Corners & Marshal Points" &&
+            {tab === "Corners & Marshal Points" && hasMarkerData &&
               (mapData?.points ? (
                 <>
                   <div className="metric-grid marker-metrics">
@@ -1280,9 +1304,14 @@ export function CircuitDetailPage() {
                     />
                     <Metric label="Sessions" value={c.session_count ?? circuitSessions.length} />
                   </div>
-                  <div className="event-grid">
-                    {circuitEvents.map((event) => (
-                      <EventCard key={event.id} event={event} compact />
+                  <div className="circuit-history-list" aria-label="Race history">
+                    {circuitHistory.map((race) => (
+                      <Link className="circuit-history-row" key={race.id} to={race.eventPath}>
+                        <strong>{race.season}</strong>
+                        <span>Round {race.round}</span>
+                        <time>{race.date}</time>
+                        <ArrowRight aria-label={`Open ${race.season} race details`} />
+                      </Link>
                     ))}
                   </div>
                 </>
@@ -1312,20 +1341,6 @@ export function CircuitDetailPage() {
                   copy="No stored sessions currently reference this circuit."
                 />
               )
-            )}
-            {tab === "Metadata" && (
-              <div className="data-view">
-                <div className="data-view-toolbar">
-                  <span>
-                    Complete circuit identity, coordinates, provenance, and
-                    catalog metadata
-                  </span>
-                </div>
-                <DataTable
-                  columns={allDataColumns(circuitMetadata)}
-                  rows={circuitMetadata}
-                />
-              </div>
             )}
           </section>
         </>
@@ -2320,6 +2335,13 @@ export function AdminPage() {
     enabled: !!me.data?.authenticated,
     refetchInterval: 5000,
   });
+  const cooldowns = useQuery({
+    queryKey: ["admin-cooldowns"],
+    queryFn: () => api<ApiEnvelope<{ until: string; reason: string }[]>>("/admin/cooldowns"),
+    enabled: !!me.data?.authenticated,
+    refetchInterval: 15000,
+    retry: false,
+  });
   const archive = useQuery({
     queryKey: ["admin-archive"],
     queryFn: () =>
@@ -2513,6 +2535,11 @@ export function AdminPage() {
             </div>
           )}
           {archive.data?.error && <div className="operation-message" role="alert">{archive.data.error}</div>}
+          {cooldowns.data?.data.map((cooldown) => (
+            <div className="operation-message" role="status" key={cooldown.until}>
+              {cooldown.reason}. Import jobs are paused until {new Date(cooldown.until).toLocaleString()}.
+            </div>
+          ))}
           <section className="section">
             <div className="section-title">
               <div>
@@ -2697,7 +2724,7 @@ function CircuitEditor({
     <section className="section">
       <div className="section-title">
         <div>
-          <span>Curated MongoDB data</span>
+          <span>Curated PostgreSQL data</span>
           <h2>Circuit metadata</h2>
         </div>
       </div>
